@@ -79,6 +79,17 @@ fn load_system_cjk_font(ctx: &egui::Context) {
     }
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -105,11 +116,17 @@ fn main() -> Result<()> {
 
     let player = Arc::new(MpvPlayer::new(config.volume)?);
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("ani-gamer-client")
+        .with_title("巴哈姆特動畫瘋")
+        .with_inner_size([1280.0, 760.0])
+        .with_min_inner_size([640.0, 400.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("巴哈姆特動畫瘋 Rust Player")
-            .with_inner_size([1280.0, 760.0])
-            .with_min_inner_size([640.0, 400.0]),
+        viewport,
         renderer: eframe::Renderer::Glow,
         ..Default::default()
     };
