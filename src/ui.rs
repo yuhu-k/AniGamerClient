@@ -1211,14 +1211,24 @@ impl AniPlayerApp {
             );
         }
 
-        // Top-left update time / year pill
-        if !card.time_label.is_empty() {
-            let label = if card.is_ref {
-                card.time_label.clone()
-            } else {
-                format!("🕒 {}", card.time_label)
-            };
-            let pill_w = (label.chars().count() as f32 * 7.5 + 14.0).clamp(52.0, 92.0);
+        // Top-left update date + time / year pill
+        let badge_text = if card.is_ref {
+            card.time_label.clone()
+        } else {
+            match (card.date_label.is_empty(), card.time_label.is_empty()) {
+                (false, false) => format!("{} {}", card.date_label, card.time_label),
+                (false, true) => card.date_label.clone(),
+                (true, false) => format!("🕒 {}", card.time_label),
+                (true, true) => String::new(),
+            }
+        };
+        if !badge_text.is_empty() {
+            let pill_galley = painter.layout_no_wrap(
+                badge_text,
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            let pill_w = (pill_galley.size().x + 12.0).min(cover_rect.width() - 62.0);
             let pill_rect = egui::Rect::from_min_size(
                 cover_rect.left_top() + Vec2::new(5.0, 5.0),
                 Vec2::new(pill_w, 20.0),
@@ -1226,13 +1236,14 @@ impl AniPlayerApp {
             painter.rect_filled(
                 pill_rect,
                 CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 185),
             );
-            painter.text(
-                pill_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(11.0),
+            painter.galley(
+                egui::pos2(
+                    pill_rect.left() + 6.0,
+                    pill_rect.center().y - pill_galley.size().y * 0.5,
+                ),
+                pill_galley,
                 Color32::WHITE,
             );
         }

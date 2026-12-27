@@ -49,6 +49,7 @@ pub struct HomeAnimeCard {
     pub anime_sn: String,
     pub title: String,
     pub episode: String,
+    pub date_label: String,
     pub time_label: String,
     pub cover_url: String,
     pub is_favorite: bool,
@@ -457,6 +458,7 @@ pub fn parse_search_html(html: &str) -> Vec<HomeAnimeCard> {
             sn,
             title,
             episode,
+            date_label: String::new(),
             time_label,
             cover_url,
             is_favorite,
@@ -477,6 +479,7 @@ pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
     let title_re = Regex::new(r#"(?s)<p\s+class=['"]anime-name['"][^>]*>(.*?)</p>"#).unwrap();
     let ep_re = Regex::new(r#"(?s)<div\s+class=['"]anime-episode['"][^>]*>.*?<p[^>]*>(.*?)</p>"#).unwrap();
     let hours_re = Regex::new(r#"(?s)<span\s+class=['"]anime-hours['"][^>]*>(.*?)</span>"#).unwrap();
+    let date_re = Regex::new(r#"(?s)<span\s+class=['"][^'"]*anime-date-info[^'"]*['"][^>]*>.*?(\d{1,2}/\d{1,2}\s*\([^)]+\))"#).unwrap();
 
     // Split by each `.newanime-date-area` block
     let marker = "class='newanime-date-area";
@@ -514,6 +517,11 @@ pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
             .map(|c| strip_html_tags(&c[1]).trim().to_string())
             .unwrap_or_default();
 
+        let date_label = date_re
+            .captures(chunk)
+            .map(|c| c[1].split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+
         let cover_url = cover_re
             .captures(chunk)
             .map(|c| c[1].trim().to_string())
@@ -530,6 +538,7 @@ pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
             anime_sn,
             title,
             episode,
+            date_label,
             time_label,
             cover_url,
             is_favorite,
@@ -1149,6 +1158,10 @@ mod tests {
 <div class='anime-episode'><p>第12集</p></div>
 <p class='anime-name'>學生會也有洞！</p>
 </div>
+<span class='anime-date-info anime-date-info-block-arrow'>
+<svg><title>svg_is_active</title></svg>
+12/27 (日)
+</span>
 <div class='newanime-date-area new-count-2 fadeIn' data-animesn='114206'>
 <a class='anime-card-block' href='animeVideo.php?sn=53388'>
 <span class='anime-hours'>23:30</span>
@@ -1164,6 +1177,7 @@ mod tests {
         assert_eq!(cards[0].sn, "53391");
         assert_eq!(cards[0].title, "學生會也有洞！");
         assert_eq!(cards[0].episode, "第12集");
+        assert_eq!(cards[0].date_label, "12/27 (日)");
         assert_eq!(cards[0].time_label, "01:00");
         assert!(cards[0].is_favorite);
         assert_eq!(cards[1].sn, "53388");
