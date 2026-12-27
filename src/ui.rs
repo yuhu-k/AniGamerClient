@@ -240,6 +240,27 @@ impl AniPlayerApp {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
+    fn handle_top_bar_submit(&mut self) {
+        let trimmed = self.input_text.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let is_direct_target = trimmed.chars().all(|c| c.is_ascii_digit())
+            || trimmed.starts_with("sn=")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+            || trimmed.contains("gamer.com.tw")
+            || trimmed.contains(".m3u8")
+            || std::path::Path::new(&trimmed).exists();
+
+        if is_direct_target {
+            self.trigger_load(trimmed);
+        } else {
+            self.home_search = trimmed;
+            self.trigger_search();
+        }
+    }
+
     fn trigger_load(&mut self, raw: String) {
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
@@ -610,20 +631,22 @@ impl eframe::App for AniPlayerApp {
 
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.input_text)
-                                .hint_text("輸入 sn (如 53391)、動畫瘋網址、.m3u8 或本機影片...")
+                                .hint_text("搜尋動畫名稱、輸入 sn (如 53391) 或網址...")
                                 .desired_width(300.0),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            let target = self.input_text.clone();
-                            self.trigger_load(target);
+                            self.handle_top_bar_submit();
                         }
 
                         if ui
-                            .button(if self.loading { "載入中..." } else { "播放" })
+                            .button(if self.loading || self.search_loading {
+                                "載入中..."
+                            } else {
+                                "搜尋 / 播放"
+                            })
                             .clicked()
                         {
-                            let target = self.input_text.clone();
-                            self.trigger_load(target);
+                            self.handle_top_bar_submit();
                         }
 
                         if self.view_mode == ViewMode::Player {

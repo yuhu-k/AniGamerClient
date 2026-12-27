@@ -259,7 +259,7 @@ pub async fn search_anime(
     url.query_pairs_mut().append_pair("keyword", kw);
 
     let resp = client
-        .get(url)
+        .get(url.clone())
         .header(REFERER, ANI_REFERER)
         .send()
         .await
@@ -273,20 +273,26 @@ pub async fn search_anime(
         ));
     }
 
-    Ok(parse_search_html(&html))
+    let cards = parse_search_html(&html);
+    eprintln!(
+        "[ani-api] search.php ({url}) -> HTTP {status}, html={} bytes, results={}",
+        html.len(),
+        cards.len()
+    );
+    Ok(cards)
 }
 
 pub fn parse_search_html(html: &str) -> Vec<HomeAnimeCard> {
     let mut cards = Vec::new();
     let mut seen = HashSet::new();
 
-    let href_re = Regex::new(r#"href=['"](animeRef|animeVideo)\.php\?sn=(\d+)['"]"#).unwrap();
-    let cover_re = Regex::new(r#"data-src=['"]([^'"]+)['"]"#).unwrap();
-    let title_re = Regex::new(r#"(?s)<p\s+class=['"]theme-name['"][^>]*>(.*?)</p>"#).unwrap();
-    let time_re = Regex::new(r#"(?s)<p\s+class=['"]theme-time['"][^>]*>(.*?)</p>"#).unwrap();
-    let ep_re = Regex::new(r#"(?s)<span\s+class=['"]theme-number['"][^>]*>(.*?)</span>"#).unwrap();
+    let href_re = Regex::new(r#"href=['"][^'"]*(animeRef|animeVideo)\.php\?sn=(\d+)['"]"#).unwrap();
+    let cover_re = Regex::new(r#"(?i)(?:data-src|src)=['"](https?://[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]"#).unwrap();
+    let title_re = Regex::new(r#"(?s)<p\s+class=['"][^'"]*theme-name[^'"]*['"][^>]*>(.*?)</p>"#).unwrap();
+    let time_re = Regex::new(r#"(?s)<p\s+class=['"][^'"]*theme-time[^'"]*['"][^>]*>(.*?)</p>"#).unwrap();
+    let ep_re = Regex::new(r#"(?s)<span\s+class=['"][^'"]*theme-number[^'"]*['"][^>]*>(.*?)</span>"#).unwrap();
 
-    // Match each <a ... class='theme-list-main' ...>...</a> block
+    // Match each <a ... class='...theme-list-main...' ...>...</a> block
     let card_re = Regex::new(r#"(?s)<a\s+[^>]*class=['"][^'"]*theme-list-main[^'"]*['"][^>]*>.*?</a>"#).unwrap();
 
     for m in card_re.find_iter(html) {
