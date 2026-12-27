@@ -34,6 +34,7 @@ pub struct PlaybackStats {
     pub container_fps: f64,
     pub vf_fps: f64,
     pub frame_drops: i64,
+    #[allow(dead_code)]
     pub decoder_drops: i64,
 }
 

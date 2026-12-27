@@ -29,32 +29,53 @@ struct Cli {
 }
 
 fn load_system_cjk_font(ctx: &egui::Context) {
-    let candidates = [
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // 1. Prefer rounded Traditional Chinese font (jf-openhuninn 粉圓體)
+    if let Some(dir) = dirs::data_local_dir() {
+        candidates.push(dir.join("ani-gamer-client").join("fonts").join("jf-openhuninn.ttf"));
+    }
+    // 2. System fallbacks
+    for p in [
         "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
-    ];
+    ] {
+        candidates.push(std::path::PathBuf::from(p));
+    }
 
-    for path in candidates {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut loaded_any = false;
+
+    for (idx, path) in candidates.iter().enumerate() {
         if Path::new(path).exists() {
             if let Ok(bytes) = std::fs::read(path) {
-                let mut fonts = egui::FontDefinitions::default();
-                fonts.font_data.insert(
-                    "cjk_fallback".to_owned(),
-                    Arc::new(egui::FontData::from_owned(bytes)),
-                );
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-                    family.push("cjk_fallback".to_owned());
+                let key = format!("cjk_font_{idx}");
+                fonts
+                    .font_data
+                    .insert(key.clone(), Arc::new(egui::FontData::from_owned(bytes)));
+                if !loaded_any {
+                    // Put the primary rounded CJK font at index 0 so all Chinese & Latin UI uses it
+                    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                        family.insert(0, key.clone());
+                    }
+                    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                        family.push(key);
+                    }
+                    loaded_any = true;
+                } else {
+                    if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                        family.push(key);
+                    }
+                    break;
                 }
-                if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                    family.push("cjk_fallback".to_owned());
-                }
-                ctx.set_fonts(fonts);
-                return;
             }
         }
+    }
+
+    if loaded_any {
+        ctx.set_fonts(fonts);
     }
 }
 
