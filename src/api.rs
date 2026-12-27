@@ -15,6 +15,7 @@ pub const API_ORIGIN: &str = "https://api.gamer.com.tw";
 #[derive(Debug, Clone)]
 pub enum TargetInput {
     AniSn(String),
+    AniRef(String),
     DirectStream { url: String, title: String },
 }
 
@@ -51,6 +52,8 @@ pub struct HomeAnimeCard {
     pub time_label: String,
     pub cover_url: String,
     pub is_favorite: bool,
+    /// True if `sn` is an animeRef.php?sn=... ID (e.g. search result poster) rather than animeVideo.php?sn=...
+    pub is_ref: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -140,9 +143,14 @@ pub fn parse_target_input(raw: &str) -> Result<TargetInput> {
     let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
 
     if host == "ani.gamer.com.tw" {
+        let is_ref = parsed.path().contains("animeRef.php");
         for (k, v) in parsed.query_pairs() {
             if k == "sn" && v.chars().all(|c| c.is_ascii_digit()) && !v.is_empty() {
-                return Ok(TargetInput::AniSn(v.to_string()));
+                return Ok(if is_ref {
+                    TargetInput::AniRef(v.to_string())
+                } else {
+                    TargetInput::AniSn(v.to_string())
+                });
             }
         }
         return Err(anyhow!("動畫瘋網址缺少有效的 sn 參數"));
@@ -231,10 +239,110 @@ pub async fn fetch_cover_rgba(url: &str, user_agent: &str) -> Result<(usize, usi
         .bytes()
         .await?;
     let img = image::load_from_memory(&bytes)?;
-    let resized = img.thumbnail(320, 460);
+    let resized = img.thumbnail(512, 512);
     let rgba = resized.to_rgba8();
     let (w, h) = rgba.dimensions();
     Ok((w as usize, h as usize, rgba.into_raw()))
+}
+
+pub async fn search_anime(
+    keyword: &str,
+    cookie: &str,
+    user_agent: &str,
+) -> Result<Vec<HomeAnimeCard>> {
+    let kw = keyword.trim();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = build_http_client(cookie, user_agent)?;
+    let mut url = Url::parse(&format!("{ANI_ORIGIN}/search.php"))?;
+    url.query_pairs_mut().append_pair("keyword", kw);
+
+    let resp = client
+        .get(url)
+        .header(REFERER, ANI_REFERER)
+        .send()
+        .await
+        .context("搜尋動畫瘋失敗")?;
+    let status = resp.status();
+    let html = resp.text().await.unwrap_or_default();
+
+    if status.as_u16() == 403 || html.contains("Just a moment...") || html.contains("cf-turnstile") {
+        return Err(anyhow!(
+            "搜尋頁受 Cloudflare 驗證保護（HTTP {status}），請先點「Chrome 登入」同步 Cookie。"
+        ));
+    }
+
+    Ok(parse_search_html(&html))
+}
+
+pub fn parse_search_html(html: &str) -> Vec<HomeAnimeCard> {
+    let mut cards = Vec::new();
+    let mut seen = HashSet::new();
+
+    let href_re = Regex::new(r#"href=['"](animeRef|animeVideo)\.php\?sn=(\d+)['"]"#).unwrap();
+    let cover_re = Regex::new(r#"data-src=['"]([^'"]+)['"]"#).unwrap();
+    let title_re = Regex::new(r#"(?s)<p\s+class=['"]theme-name['"][^>]*>(.*?)</p>"#).unwrap();
+    let time_re = Regex::new(r#"(?s)<p\s+class=['"]theme-time['"][^>]*>(.*?)</p>"#).unwrap();
+    let ep_re = Regex::new(r#"(?s)<span\s+class=['"]theme-number['"][^>]*>(.*?)</span>"#).unwrap();
+
+    // Match each <a ... class='theme-list-main' ...>...</a> block
+    let card_re = Regex::new(r#"(?s)<a\s+[^>]*class=['"][^'"]*theme-list-main[^'"]*['"][^>]*>.*?</a>"#).unwrap();
+
+    for m in card_re.find_iter(html) {
+        let block = m.as_str();
+        let Some(href_cap) = href_re.captures(block) else {
+            continue;
+        };
+        let is_ref = &href_cap[1] == "animeRef";
+        let sn = href_cap[2].to_string();
+        if !seen.insert((is_ref, sn.clone())) {
+            continue;
+        }
+
+        let title = title_re
+            .captures(block)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_else(|| format!("sn={sn}"));
+
+        let time_label = time_re
+            .captures(block)
+            .map(|c| {
+                strip_html_tags(&c[1])
+                    .trim()
+                    .trim_start_matches("年份：")
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
+
+        let episode = ep_re
+            .captures(block)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_default();
+
+        let cover_url = cover_re
+            .captures(block)
+            .map(|c| c[1].trim().to_string())
+            .unwrap_or_default();
+
+        let is_favorite = block.contains("btn-favorite")
+            && (block.contains("btn-is-active") || block.contains("is-active"))
+            && !block.contains("btn-not-active");
+
+        cards.push(HomeAnimeCard {
+            anime_sn: if is_ref { sn.clone() } else { String::new() },
+            sn,
+            title,
+            episode,
+            time_label,
+            cover_url,
+            is_favorite,
+            is_ref,
+        });
+    }
+
+    cards
 }
 
 pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
@@ -307,6 +415,7 @@ pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
             time_label,
             cover_url,
             is_favorite,
+            is_ref: false,
         });
     }
 
@@ -337,6 +446,35 @@ pub async fn load_target(raw: &str, cookie: &str, user_agent: &str) -> Result<Lo
             })
         }
         TargetInput::AniSn(sn) => load_ani_gamer_sn(&sn, cookie, user_agent).await,
+        TargetInput::AniRef(ref_sn) => {
+            let client = build_http_client(cookie, user_agent)?;
+            let ref_url = format!("{ANI_ORIGIN}/animeRef.php?sn={ref_sn}");
+            let resp = client
+                .get(&ref_url)
+                .header(REFERER, ANI_REFERER)
+                .send()
+                .await
+                .context("解析 animeRef 跳轉失敗")?;
+            let final_url = resp.url().clone();
+            let resolved_sn = final_url
+                .query_pairs()
+                .find(|(k, _)| k == "sn")
+                .map(|(_, v)| v.to_string())
+                .filter(|v| !v.is_empty() && v != &ref_sn);
+
+            if let Some(ep_sn) = resolved_sn {
+                load_ani_gamer_sn(&ep_sn, cookie, user_agent).await
+            } else {
+                // Fallback: extract first animeVideo.php?sn= from HTML
+                let html = resp.text().await.unwrap_or_default();
+                let re = Regex::new(r#"animeVideo\.php\?sn=(\d+)"#).unwrap();
+                if let Some(cap) = re.captures(&html) {
+                    load_ani_gamer_sn(&cap[1], cookie, user_agent).await
+                } else {
+                    Err(anyhow!("無法從 animeRef.php?sn={ref_sn} 取得集數 sn"))
+                }
+            }
+        }
     }
 }
 
@@ -912,5 +1050,26 @@ mod tests {
         assert!(cards[0].is_favorite);
         assert_eq!(cards[1].sn, "53388");
         assert!(!cards[1].is_favorite);
+    }
+
+    #[test]
+    fn test_parse_search_html() {
+        let sample = r#"
+<a href='animeRef.php?sn=113946' class='theme-list-main' >
+<img class='theme-img lazyload' data-src='https://p2.bahamut.com.tw/B/ACG/c/47/0000141647.JPG' alt='葬送的芙莉蓮 第二季'>
+<div class='btn-card-block btn-favorite btn-is-active '></div>
+<p class='theme-name'>葬送的芙莉蓮 第二季</p>
+<p class='theme-time'>年份：2026/01</p>
+<span class='theme-number'>共10集</span>
+</a>
+"#;
+        let cards = parse_search_html(sample);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].sn, "113946");
+        assert!(cards[0].is_ref);
+        assert_eq!(cards[0].title, "葬送的芙莉蓮 第二季");
+        assert_eq!(cards[0].time_label, "2026/01");
+        assert_eq!(cards[0].episode, "共10集");
+        assert!(cards[0].is_favorite);
     }
 }

@@ -1,8 +1,8 @@
 //! Custom native Rust video player UI built with `eframe` / `egui`.
 
 use crate::api::{
-    fetch_cover_rgba, fetch_home_recent, load_target, Episode, HomeAnimeCard, LoadedAnime,
-    QualityVariant,
+    fetch_cover_rgba, fetch_home_recent, load_target, search_anime, Episode, HomeAnimeCard,
+    LoadedAnime, QualityVariant, ANI_ORIGIN,
 };
 use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, ChromeLoginResult};
 use crate::config::AppConfig;
@@ -28,12 +28,17 @@ enum ViewMode {
 enum HomeFilter {
     All,
     Favorites,
+    Search,
 }
 
 enum AsyncEvent {
     Loaded(Result<LoadedAnime, String>),
     ChromeLoginDone(Result<ChromeLoginResult, String>),
     HomeLoaded(Result<Vec<HomeAnimeCard>, String>),
+    SearchLoaded {
+        keyword: String,
+        result: Result<Vec<HomeAnimeCard>, String>,
+    },
     CoverLoaded {
         url: String,
         width: usize,
@@ -61,12 +66,15 @@ pub struct AniPlayerApp {
     qualities: Vec<QualityVariant>,
     active_quality: String,
 
-    // Home page (recently updated anime & favorites)
+    // Home page (recently updated anime, favorites & full-site search)
     home_cards: Vec<HomeAnimeCard>,
     home_loading: bool,
     home_error: Option<String>,
     home_filter: HomeFilter,
     home_search: String,
+    search_results: Vec<HomeAnimeCard>,
+    search_loading: bool,
+    search_keyword_active: String,
     cover_textures: HashMap<String, TextureHandle>,
     cover_loading: HashSet<String>,
 
@@ -133,6 +141,9 @@ impl AniPlayerApp {
             home_error: None,
             home_filter: HomeFilter::All,
             home_search: String::new(),
+            search_results: Vec::new(),
+            search_loading: false,
+            search_keyword_active: String::new(),
             cover_textures: HashMap::new(),
             cover_loading: HashSet::new(),
             loading: false,
@@ -173,6 +184,32 @@ impl AniPlayerApp {
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::HomeLoaded(res));
+        });
+    }
+
+    fn trigger_search(&mut self) {
+        let kw = self.home_search.trim().to_string();
+        if kw.is_empty() {
+            self.home_filter = HomeFilter::All;
+            return;
+        }
+        self.view_mode = ViewMode::Home;
+        self.home_filter = HomeFilter::Search;
+        self.search_loading = true;
+        self.search_keyword_active = kw.clone();
+        self.home_error = None;
+
+        let tx = self.tx.clone();
+        let cookie = self.config.cookie.clone();
+        let ua = self.config.user_agent.clone();
+        self.rt.spawn(async move {
+            let res = search_anime(&kw, &cookie, &ua)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AsyncEvent::SearchLoaded {
+                keyword: kw,
+                result: res,
+            });
         });
     }
 
@@ -349,6 +386,20 @@ impl AniPlayerApp {
                     self.home_loading = false;
                     self.home_error = Some(err);
                 }
+                AsyncEvent::SearchLoaded { keyword, result } => {
+                    self.search_loading = false;
+                    match result {
+                        Ok(cards) => {
+                            self.home_error = None;
+                            let count = cards.len();
+                            self.search_results = cards;
+                            self.set_toast(format!("搜尋「{keyword}」找到 {count} 部動畫"));
+                        }
+                        Err(err) => {
+                            self.home_error = Some(err);
+                        }
+                    }
+                }
                 AsyncEvent::CoverLoaded {
                     url,
                     width,
@@ -496,6 +547,7 @@ impl eframe::App for AniPlayerApp {
         if (self.view_mode == ViewMode::Player && !state.paused)
             || self.loading
             || self.home_loading
+            || self.search_loading
             || self.chrome_login_in_progress
         {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -799,10 +851,15 @@ impl AniPlayerApp {
                 let total_count = self.home_cards.len();
                 let fav_count = self.home_cards.iter().filter(|c| c.is_favorite).count();
 
-                // Header bar: title + All / Favorites toggle + search + refresh
+                // Header bar: title + All / Favorites / Search tabs + full-site search box + refresh
                 ui.horizontal(|ui| {
+                    let heading_text = if self.home_filter == HomeFilter::Search {
+                        format!("搜尋結果：「{}」", self.search_keyword_active)
+                    } else {
+                        "近期更新動畫".to_string()
+                    };
                     ui.label(
-                        RichText::new("近期更新動畫")
+                        RichText::new(heading_text)
                             .size(20.0)
                             .strong()
                             .color(Color32::WHITE),
@@ -817,6 +874,7 @@ impl AniPlayerApp {
                         .clicked()
                     {
                         self.home_filter = HomeFilter::All;
+                        self.home_error = None;
                     }
 
                     if ui
@@ -829,6 +887,21 @@ impl AniPlayerApp {
                         .clicked()
                     {
                         self.home_filter = HomeFilter::Favorites;
+                        self.home_error = None;
+                    }
+
+                    if !self.search_keyword_active.is_empty() {
+                        if ui
+                            .selectable_label(
+                                self.home_filter == HomeFilter::Search,
+                                RichText::new(format!("🔍 搜尋 ({})", self.search_results.len()))
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            )
+                            .clicked()
+                        {
+                            self.home_filter = HomeFilter::Search;
+                        }
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -840,14 +913,35 @@ impl AniPlayerApp {
                             })
                             .clicked()
                         {
-                            self.trigger_load_home();
+                            if self.home_filter == HomeFilter::Search
+                                && !self.search_keyword_active.is_empty()
+                            {
+                                self.home_search = self.search_keyword_active.clone();
+                                self.trigger_search();
+                            } else {
+                                self.trigger_load_home();
+                            }
                         }
 
-                        ui.add(
+                        if ui
+                            .button(if self.search_loading {
+                                "搜尋中..."
+                            } else {
+                                "🔍 搜尋"
+                            })
+                            .clicked()
+                        {
+                            self.trigger_search();
+                        }
+
+                        let search_resp = ui.add(
                             egui::TextEdit::singleline(&mut self.home_search)
-                                .hint_text("🔍 篩選動畫名稱...")
-                                .desired_width(200.0),
+                                .hint_text("搜尋動畫瘋全站（按 Enter）...")
+                                .desired_width(220.0),
                         );
+                        if search_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            self.trigger_search();
+                        }
                     });
                 });
 
@@ -866,10 +960,19 @@ impl AniPlayerApp {
                     return;
                 }
 
-                if self.home_loading && self.home_cards.is_empty() {
+                if (self.home_filter == HomeFilter::Search && self.search_loading)
+                    || (self.home_filter != HomeFilter::Search
+                        && self.home_loading
+                        && self.home_cards.is_empty())
+                {
+                    let msg = if self.home_filter == HomeFilter::Search {
+                        format!("正在搜尋「{}」...", self.search_keyword_active)
+                    } else {
+                        "正在載入巴哈姆特動畫瘋近期更新清單...".to_string()
+                    };
                     ui.centered_and_justified(|ui| {
                         ui.label(
-                            RichText::new("正在載入巴哈姆特動畫瘋近期更新清單...")
+                            RichText::new(msg)
                                 .size(16.0)
                                 .color(Color32::from_rgb(56, 189, 248)),
                         );
@@ -888,7 +991,11 @@ impl AniPlayerApp {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             if ui.button("🔄 重試").clicked() {
-                                self.trigger_load_home();
+                                if self.home_filter == HomeFilter::Search {
+                                    self.trigger_search();
+                                } else {
+                                    self.trigger_load_home();
+                                }
                             }
                             if ui.button("🔑 Chrome 登入").clicked() {
                                 self.start_chrome_login();
@@ -922,29 +1029,30 @@ impl AniPlayerApp {
                     return;
                 }
 
-                let query = self.home_search.trim().to_lowercase();
-                let filtered: Vec<HomeAnimeCard> = self
-                    .home_cards
-                    .iter()
-                    .filter(|c| match self.home_filter {
-                        HomeFilter::All => true,
-                        HomeFilter::Favorites => c.is_favorite,
-                    })
-                    .filter(|c| {
-                        query.is_empty()
-                            || c.title.to_lowercase().contains(&query)
-                            || c.sn.contains(&query)
-                    })
-                    .cloned()
-                    .collect();
+                let is_search_mode = self.home_filter == HomeFilter::Search;
+                let filtered: Vec<HomeAnimeCard> = if is_search_mode {
+                    self.search_results.clone()
+                } else {
+                    self.home_cards
+                        .iter()
+                        .filter(|c| match self.home_filter {
+                            HomeFilter::All => true,
+                            HomeFilter::Favorites => c.is_favorite,
+                            HomeFilter::Search => true,
+                        })
+                        .cloned()
+                        .collect()
+                };
 
                 if filtered.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(60.0);
-                        let msg = if self.home_filter == HomeFilter::Favorites {
-                            "近期更新中沒有您加入收藏的動畫（或請試著重新整理 / 切換回「全部」）"
-                        } else {
-                            "找不到符合篩選條件的動畫"
+                        let msg = match self.home_filter {
+                            HomeFilter::Favorites => {
+                                "近期更新中沒有您加入收藏的動畫（或請試著重新整理 / 切換回「全部」）"
+                            }
+                            HomeFilter::Search => "找不到符合關鍵字的動畫，請試試其他關鍵字",
+                            HomeFilter::All => "尚無近期更新動畫資料",
                         };
                         ui.label(RichText::new(msg).size(15.0).color(Color32::from_gray(170)));
                     });
@@ -956,12 +1064,17 @@ impl AniPlayerApp {
                     self.request_cover(&card.cover_url);
                 }
 
+                // Recent updates use 16:9 horizontal episode thumbnails; search results use vertical posters.
+                let (card_w, cover_h) = if is_search_mode {
+                    (186.0_f32, 236.0_f32)
+                } else {
+                    (272.0_f32, 146.25_f32) // (272 - 12) = 260 px width -> 260 / 146.25 = 16:9 exact!
+                };
                 let avail_w = ui.available_width();
-                let card_w = 182.0_f32;
                 let spacing = 14.0_f32;
                 let cols = (((avail_w + spacing) / (card_w + spacing)).floor() as usize).max(2);
 
-                let mut clicked_sn: Option<String> = None;
+                let mut clicked_target: Option<String> = None;
 
                 ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -970,8 +1083,13 @@ impl AniPlayerApp {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
                                 for card in row {
-                                    if self.draw_anime_card(ui, card, card_w) {
-                                        clicked_sn = Some(card.sn.clone());
+                                    if self.draw_anime_card(ui, card, card_w, cover_h) {
+                                        let target = if card.is_ref {
+                                            format!("{ANI_ORIGIN}/animeRef.php?sn={}", card.sn)
+                                        } else {
+                                            card.sn.clone()
+                                        };
+                                        clicked_target = Some(target);
                                     }
                                 }
                             });
@@ -979,8 +1097,8 @@ impl AniPlayerApp {
                         }
                     });
 
-                if let Some(sn) = clicked_sn {
-                    self.trigger_load(sn);
+                if let Some(target) = clicked_target {
+                    self.trigger_load(target);
                 }
 
                 // Toast notification on Home view
@@ -1003,9 +1121,14 @@ impl AniPlayerApp {
             });
     }
 
-    fn draw_anime_card(&self, ui: &mut egui::Ui, card: &HomeAnimeCard, width: f32) -> bool {
-        let cover_h = 236.0_f32;
-        let total_h = cover_h + 52.0;
+    fn draw_anime_card(
+        &self,
+        ui: &mut egui::Ui,
+        card: &HomeAnimeCard,
+        width: f32,
+        cover_h: f32,
+    ) -> bool {
+        let total_h = cover_h + 54.0;
 
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::click());
         let hovered = resp.hovered();
@@ -1029,19 +1152,27 @@ impl AniPlayerApp {
 
         painter.rect(rect, Rounding::same(8.0), bg, border);
 
-        // Cover area
+        // Cover area (exact 16:9 for recent episodes, portrait for search posters)
         let cover_rect = egui::Rect::from_min_size(
             rect.min + Vec2::new(6.0, 6.0),
-            Vec2::new(width - 12.0, cover_h - 6.0),
+            Vec2::new(width - 12.0, cover_h),
         );
 
         if let Some(tex) = self.cover_textures.get(&card.cover_url) {
-            painter.image(
-                tex.id(),
-                cover_rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            // Preserve aspect ratio with center-crop UV so thumbnails never stretch
+            let tex_size = tex.size_vec2();
+            let tex_aspect = tex_size.x / tex_size.y.max(1.0);
+            let rect_aspect = cover_rect.width() / cover_rect.height().max(1.0);
+            let uv = if tex_aspect > rect_aspect {
+                let keep = rect_aspect / tex_aspect;
+                let margin = (1.0 - keep) * 0.5;
+                egui::Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
+            } else {
+                let keep = tex_aspect / rect_aspect;
+                let margin = (1.0 - keep) * 0.5;
+                egui::Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
+            };
+            painter.image(tex.id(), cover_rect, uv, Color32::WHITE);
         } else {
             painter.rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(30, 34, 44));
             painter.text(
@@ -1053,11 +1184,17 @@ impl AniPlayerApp {
             );
         }
 
-        // Top-left update time pill
+        // Top-left update time / year pill
         if !card.time_label.is_empty() {
+            let label = if card.is_ref {
+                card.time_label.clone()
+            } else {
+                format!("🕒 {}", card.time_label)
+            };
+            let pill_w = (label.chars().count() as f32 * 7.5 + 14.0).clamp(52.0, 92.0);
             let pill_rect = egui::Rect::from_min_size(
                 cover_rect.left_top() + Vec2::new(5.0, 5.0),
-                Vec2::new(56.0, 20.0),
+                Vec2::new(pill_w, 20.0),
             );
             painter.rect_filled(
                 pill_rect,
@@ -1067,7 +1204,7 @@ impl AniPlayerApp {
             painter.text(
                 pill_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("🕒 {}", card.time_label),
+                label,
                 egui::FontId::proportional(11.0),
                 Color32::WHITE,
             );
