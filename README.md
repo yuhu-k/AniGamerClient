@@ -13,8 +13,10 @@
 - **完整自訂播放器 OSD 與集數管理 (`src/ui.rs`, `src/api.rs`)**：
   - 自動隱藏的懸浮控制列：進度條、跳過 OP/ED (`+85s`)、音量/靜音、播放速度 (`0.5x–2.0x`)、HLS 多畫質切換 (`1080p/720p/540p/360p`，保留當前播放秒數)、集數側邊欄與上一集/下一集。
   - 支援輸入 `sn`（預設 `53391`）、動畫瘋網址、直接 `.m3u8` 串流網址或本機影片檔案。
-- **Cookie / Session 設定 (`src/config.rs`)**：
-  - 設定保存於 `~/.config/ani-gamer-client/config.toml`，支援直接貼上瀏覽器 `Cookie:` 字串或 Cookie-Editor JSON。
+- **Chrome 跳轉登入與 Cookie 自動同步 (`src/auth.rs`, `src/config.rs`)**：
+  - 點擊工具列「🔑 Chrome 登入」，會以獨立設定檔（`~/.local/share/ani-gamer-client/chrome-login-profile`，不影響您原本的 Chrome 資料）開啟 Chrome 登入巴哈姆特。
+  - 完成登入並載入動畫瘋頁面後，自動透過本機 CDP 讀取 `.gamer.com.tw` Cookie 與一致的 User-Agent、關閉暫時視窗、自動切回 Rust 播放器並開始載入影片。
+  - 亦支援手動貼上瀏覽器 `Cookie:` 字串或 Cookie-Editor JSON，設定保存於 `~/.config/ani-gamer-client/config.toml`。
   - 遵循官方驗證與播放流程，不繞過廣告、VIP 權限或 Cloudflare。
 
 ## 使用 Podman 建置與執行

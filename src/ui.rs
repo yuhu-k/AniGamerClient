@@ -1,6 +1,7 @@
 //! Custom native Rust video player UI built with `eframe` / `egui`.
 
 use crate::api::{load_target, Episode, LoadedAnime, QualityVariant};
+use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, ChromeLoginResult};
 use crate::config::AppConfig;
 use crate::danmu::DanmuEngine;
 use crate::player::{MpvPlayer, PlaybackState};
@@ -8,12 +9,14 @@ use egui::{
     Align, Color32, Frame, Key, Layout, Margin, RichText, Rounding, ScrollArea, Sense, Slider,
     Stroke, Vec2, ViewportCommand,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 enum AsyncEvent {
     Loaded(Result<LoadedAnime, String>),
+    ChromeLoginDone(Result<ChromeLoginResult, String>),
 }
 
 pub struct AniPlayerApp {
@@ -36,6 +39,9 @@ pub struct AniPlayerApp {
 
     // Status & UI state
     loading: bool,
+    chrome_login_in_progress: bool,
+    chrome_login_cancel: Option<Arc<AtomicBool>>,
+    baha_id: Option<String>,
     notice: Option<String>,
     toast: Option<(String, Instant)>,
     show_sidebar: bool,
@@ -65,6 +71,7 @@ impl AniPlayerApp {
 
         let draft_cookie = config.cookie.clone();
         let draft_ua = config.user_agent.clone();
+        let baha_id = extract_baha_id(&config.cookie);
 
         let mut app = Self {
             rt,
@@ -81,6 +88,9 @@ impl AniPlayerApp {
             qualities: Vec::new(),
             active_quality: "Auto".to_string(),
             loading: false,
+            chrome_login_in_progress: false,
+            chrome_login_cancel: None,
+            baha_id,
             notice: None,
             toast: None,
             show_sidebar: false,
@@ -123,7 +133,45 @@ impl AniPlayerApp {
         });
     }
 
-    fn handle_async_events(&mut self) {
+    fn start_chrome_login(&mut self) {
+        if self.chrome_login_in_progress {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.chrome_login_cancel = Some(Arc::clone(&cancel));
+        self.chrome_login_in_progress = true;
+        self.notice = None;
+        self.set_toast("已開啟 Chrome 登入視窗，請完成巴哈姆特登入...");
+
+        let tx = self.tx.clone();
+        let sn = self.current_sn.clone();
+        self.rt.spawn(async move {
+            let res = login_via_chrome(sn, cancel)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AsyncEvent::ChromeLoginDone(res));
+        });
+    }
+
+    fn cancel_chrome_login(&mut self) {
+        if let Some(ref flag) = self.chrome_login_cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.chrome_login_in_progress = false;
+        self.chrome_login_cancel = None;
+        self.set_toast("已取消 Chrome 登入");
+    }
+
+    fn logout(&mut self) {
+        self.draft_cookie.clear();
+        self.config.cookie.clear();
+        self.baha_id = None;
+        clear_chrome_profile();
+        let _ = self.config.save();
+        self.set_toast("已登出並清除 Cookie 與 Chrome 登入資料");
+    }
+
+    fn handle_async_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AsyncEvent::Loaded(Ok(loaded)) => {
@@ -163,6 +211,29 @@ impl AniPlayerApp {
                 }
                 AsyncEvent::Loaded(Err(err)) => {
                     self.loading = false;
+                    self.notice = Some(err);
+                }
+                AsyncEvent::ChromeLoginDone(Ok(res)) => {
+                    self.chrome_login_in_progress = false;
+                    self.chrome_login_cancel = None;
+                    self.baha_id = Some(res.baha_id.clone());
+                    self.config.cookie = res.cookie_header.clone();
+                    if !res.user_agent.is_empty() {
+                        self.config.user_agent = res.user_agent.clone();
+                    }
+                    self.draft_cookie = self.config.cookie.clone();
+                    self.draft_ua = self.config.user_agent.clone();
+                    let _ = self.config.save();
+
+                    // Bring the native Rust player back to focus and reload the video
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.set_toast(format!("✅ 登入成功：{}，正在載入影片...", res.baha_id));
+                    let target = self.input_text.clone();
+                    self.trigger_load(target);
+                }
+                AsyncEvent::ChromeLoginDone(Err(err)) => {
+                    self.chrome_login_in_progress = false;
+                    self.chrome_login_cancel = None;
                     self.notice = Some(err);
                 }
             }
@@ -264,7 +335,7 @@ impl AniPlayerApp {
 
 impl eframe::App for AniPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_async_events();
+        self.handle_async_events(ctx);
 
         // Track pointer movement for OSD auto-hide
         if ctx.input(|i| i.pointer.delta().length_sq() > 0.5 || i.pointer.any_down()) {
@@ -274,8 +345,8 @@ impl eframe::App for AniPlayerApp {
         let state = self.player.state();
         self.handle_shortcuts(ctx, &state);
 
-        // Keep smooth danmu & seekbar updates while playing
-        if !state.paused || self.loading {
+        // Keep smooth danmu & seekbar updates while playing or waiting for Chrome login
+        if !state.paused || self.loading || self.chrome_login_in_progress {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
@@ -325,10 +396,45 @@ impl eframe::App for AniPlayerApp {
                         );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("⚙ 設定 / Cookie").clicked() {
+                            if ui.button("⚙ 設定").clicked() {
                                 self.draft_cookie = self.config.cookie.clone();
                                 self.draft_ua = self.config.user_agent.clone();
                                 self.show_settings = true;
+                            }
+
+                            if self.chrome_login_in_progress {
+                                if ui.button("✖ 取消登入").clicked() {
+                                    self.cancel_chrome_login();
+                                }
+                                ui.label(
+                                    RichText::new("等待 Chrome 登入中...")
+                                        .color(Color32::from_rgb(255, 196, 61)),
+                                );
+                            } else if let Some(ref uid) = self.baha_id.clone() {
+                                ui.menu_button(
+                                    RichText::new(format!("👤 {uid}"))
+                                        .color(Color32::from_rgb(110, 231, 183)),
+                                    |ui| {
+                                        if ui.button("🔄 用 Chrome 重新登入 / 刷新 Cookie").clicked() {
+                                            ui.close_menu();
+                                            self.start_chrome_login();
+                                        }
+                                        if ui.button("🚪 登出並清除 Cookie").clicked() {
+                                            ui.close_menu();
+                                            self.logout();
+                                        }
+                                    },
+                                );
+                            } else if ui
+                                .button(
+                                    RichText::new("🔑 Chrome 登入")
+                                        .color(Color32::from_rgb(125, 211, 252))
+                                        .strong(),
+                                )
+                                .on_hover_text("開啟 Chrome 完成巴哈姆特登入後自動同步 Cookie 並跳回播放")
+                                .clicked()
+                            {
+                                self.start_chrome_login();
                             }
 
                             let ep_label = if self.episodes.is_empty() {
@@ -416,16 +522,33 @@ impl eframe::App for AniPlayerApp {
                 self.danmu
                     .render(&danmu_painter, rect, state.position, &self.config);
 
-                // 3. Loading / Notice overlay banner
-                if self.loading || state.buffering {
+                // 3. Loading / Chrome Login / Notice overlay banner
+                if self.chrome_login_in_progress {
+                    draw_center_badge(
+                        ui,
+                        rect,
+                        "🔑 請在開啟的 Chrome 視窗完成巴哈姆特登入，完成後將自動跳回並播放...",
+                        Color32::from_rgb(255, 196, 61),
+                    );
+                } else if self.loading || state.buffering {
                     let msg = if self.loading {
                         "正在解析動畫瘋串流與彈幕..."
                     } else {
                         "緩衝中..."
                     };
                     draw_center_badge(ui, rect, msg, Color32::from_rgb(0, 180, 216));
-                } else if let Some(ref notice) = self.notice {
-                    draw_notice_card(ui, rect, notice, &mut self.show_settings);
+                } else if let Some(ref notice) = self.notice.clone() {
+                    let mut trigger_login = false;
+                    draw_notice_card(
+                        ui,
+                        rect,
+                        notice,
+                        &mut self.show_settings,
+                        &mut trigger_login,
+                    );
+                    if trigger_login {
+                        self.start_chrome_login();
+                    }
                 }
 
                 // 4. Toast notification
@@ -728,9 +851,14 @@ impl AniPlayerApp {
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
+                    if ui.button("🔑 使用 Chrome 登入並同步").clicked() {
+                        self.show_settings = false;
+                        self.start_chrome_login();
+                    }
                     if ui.button("儲存並重新載入").clicked() {
                         self.config.cookie = AppConfig::normalize_cookie_input(&self.draft_cookie);
                         self.config.user_agent = self.draft_ua.trim().to_string();
+                        self.baha_id = extract_baha_id(&self.config.cookie);
                         if let Err(e) = self.config.save() {
                             self.set_toast(format!("儲存失敗：{e}"));
                         } else {
@@ -740,11 +868,8 @@ impl AniPlayerApp {
                             self.trigger_load(target);
                         }
                     }
-                    if ui.button("清除 Cookie").clicked() {
-                        self.draft_cookie.clear();
-                        self.config.cookie.clear();
-                        let _ = self.config.save();
-                        self.set_toast("已清除 Cookie");
+                    if ui.button("登出 / 清除 Cookie").clicked() {
+                        self.logout();
                     }
                 });
             });
@@ -769,7 +894,13 @@ fn draw_center_badge(ui: &mut egui::Ui, rect: egui::Rect, text: &str, accent: Co
         });
 }
 
-fn draw_notice_card(ui: &mut egui::Ui, rect: egui::Rect, notice: &str, show_settings: &mut bool) {
+fn draw_notice_card(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    notice: &str,
+    show_settings: &mut bool,
+    trigger_chrome_login: &mut bool,
+) {
     egui::Area::new(egui::Id::new("notice_card"))
         .fixed_pos(rect.center() - Vec2::new(240.0, 70.0))
         .show(ui.ctx(), |ui| {
@@ -789,9 +920,21 @@ fn draw_notice_card(ui: &mut egui::Ui, rect: egui::Rect, notice: &str, show_sett
                     ui.add_space(6.0);
                     ui.label(RichText::new(notice).color(Color32::from_gray(230)));
                     ui.add_space(10.0);
-                    if ui.button("開啟 Cookie / 帳號設定").clicked() {
-                        *show_settings = true;
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(
+                                RichText::new("🔑 使用 Chrome 登入並同步 Cookie")
+                                    .strong()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            )
+                            .clicked()
+                        {
+                            *trigger_chrome_login = true;
+                        }
+                        if ui.button("手動設定 Cookie").clicked() {
+                            *show_settings = true;
+                        }
+                    });
                 });
         });
 }
