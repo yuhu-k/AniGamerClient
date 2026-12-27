@@ -1,26 +1,25 @@
-//! Browser-handoff login via an isolated Google Chrome profile and local CDP.
+//! Browser-handoff login using the user's personal Google Chrome profile.
 //!
-//! Launches a visible Chrome window with its own dedicated `--user-data-dir` so the user
-//! can log into Bahamut normally (including 2FA / passkeys / any verification). Once login
-//! completes on `gamer.com.tw` and `ani.gamer.com.tw` settles, this module reads the session
-//! cookies and matching User-Agent over localhost CDP, closes the temporary window, and
-//! hands them back to the native Rust player.
+//! Opens `ani.gamer.com.tw` directly in the user's existing personal Chrome (no incognito,
+//! no isolated profile) with a one-time localhost callback port & token in the URL fragment.
+//! The companion `chrome-extension/` reads `.gamer.com.tw` cookies (including HttpOnly) via
+//! Chrome's official `chrome.cookies` API, POSTs them back to `127.0.0.1:<port>/callback`,
+//! closes the tab, and returns control to the native Rust player.
 
 use crate::api::ANI_ORIGIN;
 use crate::config::DEFAULT_SN;
 use anyhow::{anyhow, Context, Result};
-use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, Value};
-use std::net::TcpListener;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio_tungstenite::tungstenite::Message;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
-const LOGIN_URL: &str = "https://user.gamer.com.tw/login.php";
+const DEFAULT_CALLBACK_PORT: u16 = 19876;
 
 #[derive(Debug, Clone)]
 pub struct ChromeLoginResult {
@@ -30,40 +29,39 @@ pub struct ChromeLoginResult {
 }
 
 #[derive(Debug, Deserialize)]
-struct CdpVersion {
-    #[serde(rename = "webSocketDebuggerUrl")]
-    ws_url: String,
-    #[serde(rename = "User-Agent")]
-    user_agent: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CdpTarget {
-    #[serde(rename = "type")]
-    target_type: Option<String>,
-    url: Option<String>,
-    title: Option<String>,
-    #[serde(rename = "webSocketDebuggerUrl")]
-    ws_url: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct CdpCookie {
+struct SyncCookie {
     name: String,
     value: String,
+    #[serde(default = "default_domain")]
     domain: String,
 }
 
-pub fn chrome_profile_dir() -> PathBuf {
-    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("ani-gamer-client").join("chrome-login-profile")
+fn default_domain() -> String {
+    ".gamer.com.tw".to_string()
 }
 
-pub fn clear_chrome_profile() {
-    let dir = chrome_profile_dir();
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(dir);
+#[derive(Debug, Deserialize)]
+struct CallbackPayload {
+    #[serde(default)]
+    token: String,
+    cookies: Vec<SyncCookie>,
+    #[serde(rename = "userAgent", default)]
+    user_agent: String,
+}
+
+pub fn extension_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        // target/release/ani-gamer-client -> repo root / chrome-extension
+        if let Some(root) = exe.parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+            let candidate = root.join("chrome-extension");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
     }
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("chrome-extension")
 }
 
 pub fn extract_baha_id(cookie: &str) -> Option<String> {
@@ -117,177 +115,169 @@ pub fn find_chrome_binary() -> Result<PathBuf> {
     }
 
     Err(anyhow!(
-        "找不到 Google Chrome / Chromium。請安裝 Chrome 或設定環境變數 ANI_CHROME_BIN。"
+        "找不到 Google Chrome / Chromium。請確認已安裝 Chrome 或設定環境變數 ANI_CHROME_BIN。"
     ))
 }
 
-fn allocate_local_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("無法分配本機除錯埠號")?;
-    Ok(listener.local_addr()?.port())
+fn generate_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id() as u128;
+    format!("{:016x}{:08x}", nanos ^ (pid << 32), (nanos >> 64) as u32 ^ std::process::id())
 }
 
-struct ChildGuard(Option<Child>);
-
-impl ChildGuard {
-    fn is_exited(&mut self) -> bool {
-        if let Some(ref mut child) = self.0 {
-            matches!(child.try_wait(), Ok(Some(_)))
-        } else {
-            true
-        }
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
-pub async fn login_via_chrome(
+pub async fn login_via_personal_chrome(
     target_sn: Option<String>,
     cancel: Arc<AtomicBool>,
 ) -> Result<ChromeLoginResult> {
     let chrome_bin = find_chrome_binary()?;
-    let port = allocate_local_port()?;
-    let profile_dir = chrome_profile_dir();
-    std::fs::create_dir_all(&profile_dir).context("建立 Chrome 登入設定檔目錄失敗")?;
+
+    // Bind localhost callback server (prefer 19876 for easy manual sync fallback)
+    let listener = match TcpListener::bind(("127.0.0.1", DEFAULT_CALLBACK_PORT)).await {
+        Ok(l) => l,
+        Err(_) => TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .context("無法啟動本機登入回呼伺服器")?,
+    };
+    let port = listener.local_addr()?.port();
+    let token = generate_token();
 
     let sn = target_sn.unwrap_or_else(|| DEFAULT_SN.to_string());
-    let ani_target_url = format!("{ANI_ORIGIN}/animeVideo.php?sn={sn}");
+    let launch_url = format!(
+        "{ANI_ORIGIN}/animeVideo.php?sn={sn}#ani_client_port={port}&ani_client_token={token}"
+    );
 
-    let child = Command::new(&chrome_bin)
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg(format!("--user-data-dir={}", profile_dir.display()))
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--window-size=1024,760")
-        .arg(LOGIN_URL)
+    // Open directly in the user's personal Chrome profile (no --user-data-dir, no --incognito)
+    Command::new(&chrome_bin)
+        .arg(&launch_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .with_context(|| format!("無法啟動 Chrome：{}", chrome_bin.display()))?;
+        .with_context(|| format!("無法啟動個人 Chrome：{}", chrome_bin.display()))?;
 
-    let mut guard = ChildGuard(Some(child));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
-        .build()?;
+    let deadline = Instant::now() + Duration::from_secs(300);
 
-    // 1. Wait for Chrome CDP endpoint to come up
-    let version_url = format!("http://127.0.0.1:{port}/json/version");
-    let mut version_info: Option<CdpVersion> = None;
-    let boot_deadline = Instant::now() + Duration::from_secs(20);
-
-    while Instant::now() < boot_deadline {
+    while Instant::now() < deadline {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow!("已取消 Chrome 登入"));
         }
-        if guard.is_exited() {
-            return Err(anyhow!("Chrome 視窗在完成登入前已關閉"));
-        }
-        if let Ok(resp) = http.get(&version_url).send().await {
-            if let Ok(v) = resp.json::<CdpVersion>().await {
-                version_info = Some(v);
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 
-    let version = version_info.ok_or_else(|| anyhow!("等待 Chrome 啟動逾時"))?;
-    let user_agent = version.user_agent.unwrap_or_default();
+        let accept_res = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        let Ok(Ok((mut stream, _))) = accept_res else {
+            continue;
+        };
 
-    // 2. Connect to Browser-level CDP WebSocket to poll cookies across all gamer.com.tw domains
-    let (mut ws, _) = tokio_tungstenite::connect_async(&version.ws_url)
-        .await
-        .context("連線至 Chrome CDP 失敗")?;
+        let mut buf = Vec::with_capacity(16384);
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
 
-    let mut msg_id: u64 = 1;
-    let mut navigated_to_ani = false;
-    let mut ani_settle_since: Option<Instant> = None;
-    let login_deadline = Instant::now() + Duration::from_secs(300);
+        // Read HTTP request headers + body
+        let read_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < read_deadline {
+            let n = match tokio::time::timeout(Duration::from_millis(300), stream.read(&mut chunk)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => n,
+                _ => break,
+            };
+            buf.extend_from_slice(&chunk[..n]);
 
-    while Instant::now() < login_deadline {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(anyhow!("已取消 Chrome 登入"));
-        }
-        if guard.is_exited() {
-            return Err(anyhow!("Chrome 視窗已關閉，未完成登入"));
-        }
-
-        let cookies = fetch_all_cookies(&mut ws, &mut msg_id).await.unwrap_or_default();
-        let gamer_cookies: Vec<&CdpCookie> = cookies
-            .iter()
-            .filter(|c| is_gamer_domain(&c.domain))
-            .collect();
-
-        let baha_id = gamer_cookies
-            .iter()
-            .find(|c| c.name == "BAHAID" && !c.value.is_empty())
-            .map(|c| c.value.clone());
-        let has_rune = gamer_cookies
-            .iter()
-            .any(|c| c.name == "BAHARUNE" && !c.value.is_empty());
-
-        if let (Some(uid), true) = (baha_id, has_rune) {
-            // Once logged into Bahamut, navigate the visible Chrome tab to ani.gamer.com.tw
-            // so ani.gamer.com.tw session / verification cookies are established naturally.
-            let targets = fetch_targets(&http, port).await.unwrap_or_default();
-            let on_ani_ready = targets.iter().any(|t| {
-                let is_page = t.target_type.as_deref() == Some("page");
-                let url = t.url.as_deref().unwrap_or("");
-                let title = t.title.as_deref().unwrap_or("");
-                is_page
-                    && url.contains("ani.gamer.com.tw")
-                    && !title.contains("Just a moment")
-                    && !title.is_empty()
-            });
-
-            if !navigated_to_ani && !on_ani_ready {
-                if let Some(page) = targets
-                    .iter()
-                    .find(|t| t.target_type.as_deref() == Some("page") && t.ws_url.is_some())
-                {
-                    if let Some(ref page_ws) = page.ws_url {
-                        let _ = navigate_page(page_ws, &ani_target_url).await;
-                        navigated_to_ani = true;
-                    }
+            if expected_total.is_none() {
+                if let Some(hdr_end) = find_header_end(&buf) {
+                    let headers_str = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let content_len = parse_content_length(&headers_str).unwrap_or(0);
+                    expected_total = Some(hdr_end + content_len);
                 }
             }
-
-            if on_ani_ready {
-                let since = ani_settle_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_millis(1200) {
-                    // Re-fetch final settled cookies
-                    let final_cookies =
-                        fetch_all_cookies(&mut ws, &mut msg_id).await.unwrap_or(cookies);
-                    let header = format_gamer_cookie_header(&final_cookies);
-                    // Close Chrome gracefully via CDP Browser.close
-                    let _ = send_cdp_command(&mut ws, &mut msg_id, "Browser.close", json!({})).await;
-                    tokio::time::sleep(Duration::from_millis(250)).await;
-                    guard.kill_now();
-
-                    return Ok(ChromeLoginResult {
-                        baha_id: uid,
-                        cookie_header: header,
-                        user_agent,
-                    });
+            if let Some(total) = expected_total {
+                if buf.len() >= total {
+                    break;
                 }
             }
         }
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let req_str = String::from_utf8_lossy(&buf);
+
+        // Handle CORS preflight
+        if req_str.starts_with("OPTIONS ") {
+            let resp = "HTTP/1.1 204 No Content\r\n\
+                Access-Control-Allow-Origin: *\r\n\
+                Access-Control-Allow-Methods: POST, OPTIONS\r\n\
+                Access-Control-Allow-Headers: Content-Type\r\n\
+                Content-Length: 0\r\n\
+                Connection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            continue;
+        }
+
+        if !req_str.starts_with("POST /callback") {
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            continue;
+        }
+
+        let Some(hdr_end) = find_header_end(&buf) else {
+            continue;
+        };
+        let body = &buf[hdr_end..];
+        let payload: CallbackPayload = match serde_json::from_slice(body) {
+            Ok(p) => p,
+            Err(_) => {
+                let resp = "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes()).await;
+                continue;
+            }
+        };
+
+        // Allow matching token (automatic flow) or empty token from manual popup click on 127.0.0.1
+        if !payload.token.is_empty() && payload.token != token {
+            let resp = "HTTP/1.1 403 Forbidden\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            continue;
+        }
+
+        let cookie_header = format_gamer_cookie_header(&payload.cookies);
+        let Some(baha_id) = extract_baha_id(&cookie_header) else {
+            let resp = "HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            continue;
+        };
+
+        let resp = "HTTP/1.1 200 OK\r\n\
+            Access-Control-Allow-Origin: *\r\n\
+            Content-Type: application/json\r\n\
+            Content-Length: 11\r\n\
+            Connection: close\r\n\r\n\
+            {\"ok\":true}";
+        let _ = stream.write_all(resp.as_bytes()).await;
+
+        return Ok(ChromeLoginResult {
+            baha_id,
+            cookie_header,
+            user_agent: payload.user_agent,
+        });
     }
 
-    Err(anyhow!("Chrome 登入逾時（超過 5 分鐘）"))
+    Err(anyhow!("等待個人 Chrome 同步 Cookie 逾時（超過 5 分鐘）"))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|pos| pos + 4)
+}
+
+fn parse_content_length(headers: &str) -> Option<usize> {
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                return v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    None
 }
 
 fn is_gamer_domain(domain: &str) -> bool {
@@ -295,9 +285,8 @@ fn is_gamer_domain(domain: &str) -> bool {
     d == "gamer.com.tw" || d.ends_with(".gamer.com.tw")
 }
 
-fn format_gamer_cookie_header(cookies: &[CdpCookie]) -> String {
-    // Prefer ani.gamer.com.tw specific cookies over broader .gamer.com.tw if same name exists
-    let mut map = std::collections::BTreeMap::<String, (bool, String)>::new();
+fn format_gamer_cookie_header(cookies: &[SyncCookie]) -> String {
+    let mut map = BTreeMap::<String, (bool, String)>::new();
     for c in cookies {
         if !is_gamer_domain(&c.domain) || c.name.is_empty() {
             continue;
@@ -316,73 +305,6 @@ fn format_gamer_cookie_header(cookies: &[CdpCookie]) -> String {
         .join("; ")
 }
 
-async fn fetch_targets(http: &reqwest::Client, port: u16) -> Result<Vec<CdpTarget>> {
-    let list_url = format!("http://127.0.0.1:{port}/json/list");
-    let targets = http.get(list_url).send().await?.json::<Vec<CdpTarget>>().await?;
-    Ok(targets)
-}
-
-async fn navigate_page(page_ws_url: &str, url: &str) -> Result<()> {
-    let (mut ws, _) = tokio_tungstenite::connect_async(page_ws_url).await?;
-    let mut id = 1u64;
-    let _ = send_cdp_command(&mut ws, &mut id, "Page.navigate", json!({ "url": url })).await?;
-    Ok(())
-}
-
-async fn fetch_all_cookies<S>(ws: &mut S, msg_id: &mut u64) -> Result<Vec<CdpCookie>>
-where
-    S: SinkExt<Message> + StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    let val = send_cdp_command(ws, msg_id, "Storage.getCookies", json!({})).await?;
-    let cookies_val = val
-        .get("result")
-        .and_then(|r| r.get("cookies"))
-        .cloned()
-        .unwrap_or(Value::Array(Vec::new()));
-    let cookies: Vec<CdpCookie> = serde_json::from_value(cookies_val).unwrap_or_default();
-    Ok(cookies)
-}
-
-async fn send_cdp_command<S>(
-    ws: &mut S,
-    msg_id: &mut u64,
-    method: &str,
-    params: Value,
-) -> Result<Value>
-where
-    S: SinkExt<Message> + StreamExt<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
-    S::Error: std::fmt::Display,
-{
-    let id = *msg_id;
-    *msg_id += 1;
-    let payload = json!({
-        "id": id,
-        "method": method,
-        "params": params,
-    });
-    ws.send(Message::Text(payload.to_string().into()))
-        .await
-        .map_err(|e| anyhow!("CDP send error: {e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        let next = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
-        match next {
-            Ok(Some(Ok(Message::Text(txt)))) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                    if v.get("id").and_then(|i| i.as_u64()) == Some(id) {
-                        return Ok(v);
-                    }
-                }
-            }
-            Ok(Some(Ok(_))) => continue,
-            _ => break,
-        }
-    }
-    Err(anyhow!("CDP command {method} timed out"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,22 +321,22 @@ mod tests {
     #[test]
     fn test_format_gamer_cookie_header_prefers_ani_domain() {
         let cookies = vec![
-            CdpCookie {
+            SyncCookie {
                 name: "BAHAID".into(),
                 value: "u1".into(),
                 domain: ".gamer.com.tw".into(),
             },
-            CdpCookie {
+            SyncCookie {
                 name: "sid".into(),
                 value: "broad".into(),
                 domain: ".gamer.com.tw".into(),
             },
-            CdpCookie {
+            SyncCookie {
                 name: "sid".into(),
                 value: "ani_specific".into(),
                 domain: "ani.gamer.com.tw".into(),
             },
-            CdpCookie {
+            SyncCookie {
                 name: "other".into(),
                 value: "ignored".into(),
                 domain: "google.com".into(),
@@ -422,5 +344,11 @@ mod tests {
         ];
         let header = format_gamer_cookie_header(&cookies);
         assert_eq!(header, "BAHAID=u1; sid=ani_specific");
+    }
+
+    #[test]
+    fn test_parse_content_length() {
+        let h = "POST /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 42\r\n";
+        assert_eq!(parse_content_length(h), Some(42));
     }
 }

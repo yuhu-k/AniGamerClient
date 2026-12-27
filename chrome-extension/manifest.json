@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Ani-Gamer Rust Player Sync",
+  "version": "1.0.0",
+  "description": "從個人 Chrome 自動同步巴哈姆特動畫瘋登入 Cookie 至本機 Rust 播放器",
+  "permissions": ["cookies", "tabs"],
+  "host_permissions": [
+    "https://*.gamer.com.tw/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "同步巴哈 Cookie 至 Rust 播放器",
+    "default_popup": "popup.html"
+  }
+}
