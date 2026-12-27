@@ -334,12 +334,16 @@ impl MpvPlayer {
                 let _ = self.set_property_string("interpolation", "no");
                 let _ = self.set_property_string("video-sync", "audio");
                 let _ = self.set_property_string("override-display-fps", "0");
-                let _ = self.set_property_string(
+                // Downscale to 720p before single-threaded MCI motion interpolation so mid-range
+                // CPUs sustain smooth 60fps without drops, then let Anime4K GPU-upscale to 1080p/2K/4K.
+                if let Err(e) = self.set_property_string(
                     "vf",
                     &format!(
-                        "lavfi=[minterpolate=fps={fps_num}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:mb_size=16:search_param=16:scd=fdiff:scd_threshold=10]"
+                        "lavfi=[scale=-2:720,minterpolate=fps={fps_num}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:mb_size=16:search_param=8:scd=fdiff:scd_threshold=10]"
                     ),
-                );
+                ) {
+                    eprintln!("[ani-player] MotionFast vf error: {e}");
+                }
             }
         }
 
@@ -551,41 +555,35 @@ impl MpvPlayer {
             return;
         };
 
-        // 3. Render mpv frame into offscreen FBO if a new frame is ready (or resized)
-        let should_render = state
-            .trigger
-            .as_ref()
-            .map(|t| t.needs_redraw.swap(false, Ordering::AcqRel))
-            .unwrap_or(true)
-            || need_resize;
-
-        if should_render {
-            let flags = unsafe { (self.lib.render_context_update)(render_ctx) };
-            if (flags & MPV_RENDER_UPDATE_FRAME) != 0 || need_resize {
-                let mut mpv_fbo = mpv_opengl_fbo {
-                    fbo: fbo.fbo.0.get() as c_int,
-                    w: fbo.width,
-                    h: fbo.height,
-                    internal_format: glow::RGBA8 as c_int,
-                };
-                let mut flip_y: c_int = 1;
-                let mut params = [
-                    mpv_render_param {
-                        param_type: MPV_RENDER_PARAM_OPENGL_FBO,
-                        data: (&mut mpv_fbo as *mut mpv_opengl_fbo).cast(),
-                    },
-                    mpv_render_param {
-                        param_type: MPV_RENDER_PARAM_FLIP_Y,
-                        data: (&mut flip_y as *mut c_int).cast(),
-                    },
-                    mpv_render_param {
-                        param_type: MPV_RENDER_PARAM_INVALID,
-                        data: std::ptr::null_mut(),
-                    },
-                ];
-                unsafe {
-                    (self.lib.render_context_render)(render_ctx, params.as_mut_ptr());
-                }
+        // 3. Always poll mpv_render_context_update so libmpv's interpolation clock advances smoothly
+        if let Some(ref t) = state.trigger {
+            t.needs_redraw.store(false, Ordering::Release);
+        }
+        let flags = unsafe { (self.lib.render_context_update)(render_ctx) };
+        if (flags & MPV_RENDER_UPDATE_FRAME) != 0 || need_resize {
+            let mut mpv_fbo = mpv_opengl_fbo {
+                fbo: fbo.fbo.0.get() as c_int,
+                w: fbo.width,
+                h: fbo.height,
+                internal_format: glow::RGBA8 as c_int,
+            };
+            let mut flip_y: c_int = 1;
+            let mut params = [
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_OPENGL_FBO,
+                    data: (&mut mpv_fbo as *mut mpv_opengl_fbo).cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_FLIP_Y,
+                    data: (&mut flip_y as *mut c_int).cast(),
+                },
+                mpv_render_param {
+                    param_type: MPV_RENDER_PARAM_INVALID,
+                    data: std::ptr::null_mut(),
+                },
+            ];
+            unsafe {
+                (self.lib.render_context_render)(render_ctx, params.as_mut_ptr());
             }
         }
 

@@ -617,15 +617,27 @@ impl AniPlayerApp {
         if ctx.wants_keyboard_input() || self.show_settings {
             return;
         }
+
+        // IMPORTANT: Never call `ctx.send_viewport_cmd` or `ctx.set_cursor_icon` inside
+        // `ctx.input(...)`, as that tries to take a write lock while holding a read lock
+        // on egui's Context RwLock and deadlocks the UI thread.
+        let mut want_toggle_fs = false;
+        let mut want_exit_fs = false;
+
         if self.view_mode != ViewMode::Player {
             ctx.input(|i| {
                 if i.key_pressed(Key::F11) {
-                    self.toggle_fullscreen(ctx);
+                    want_toggle_fs = true;
                 }
                 if i.key_pressed(Key::Escape) && self.is_fullscreen {
-                    self.set_fullscreen(ctx, false);
+                    want_exit_fs = true;
                 }
             });
+            if want_exit_fs {
+                self.set_fullscreen(ctx, false);
+            } else if want_toggle_fs {
+                self.toggle_fullscreen(ctx);
+            }
             return;
         }
 
@@ -681,7 +693,7 @@ impl AniPlayerApp {
                 self.set_toast(if !state.muted { "靜音" } else { "取消靜音" });
             }
             if i.key_pressed(Key::F) || i.key_pressed(Key::F11) {
-                self.toggle_fullscreen(ctx);
+                want_toggle_fs = true;
             }
             if i.key_pressed(Key::Escape) {
                 if self.show_enhance_popup {
@@ -689,10 +701,16 @@ impl AniPlayerApp {
                 } else if self.show_danmu_popup {
                     self.show_danmu_popup = false;
                 } else if self.is_fullscreen {
-                    self.set_fullscreen(ctx, false);
+                    want_exit_fs = true;
                 }
             }
         });
+
+        if want_exit_fs {
+            self.set_fullscreen(ctx, false);
+        } else if want_toggle_fs {
+            self.toggle_fullscreen(ctx);
+        }
     }
 }
 
