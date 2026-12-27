@@ -1,7 +1,7 @@
 //! Custom native Rust video player UI built with `eframe` / `egui`.
 
 use crate::api::{load_target, Episode, LoadedAnime, QualityVariant};
-use crate::auth::{extension_dir, extract_baha_id, login_via_personal_chrome, ChromeLoginResult};
+use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, ChromeLoginResult};
 use crate::config::AppConfig;
 use crate::danmu::DanmuEngine;
 use crate::player::{MpvPlayer, PlaybackState};
@@ -141,12 +141,12 @@ impl AniPlayerApp {
         self.chrome_login_cancel = Some(Arc::clone(&cancel));
         self.chrome_login_in_progress = true;
         self.notice = None;
-        self.set_toast("已以您的個人 Chrome 開啟登入頁面，等待同步 Cookie...");
+        self.set_toast("已開啟 Chrome 登入視窗，請完成巴哈姆特登入...");
 
         let tx = self.tx.clone();
         let sn = self.current_sn.clone();
         self.rt.spawn(async move {
-            let res = login_via_personal_chrome(sn, cancel)
+            let res = login_via_chrome(sn, cancel)
                 .await
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(AsyncEvent::ChromeLoginDone(res));
@@ -166,8 +166,9 @@ impl AniPlayerApp {
         self.draft_cookie.clear();
         self.config.cookie.clear();
         self.baha_id = None;
+        clear_chrome_profile();
         let _ = self.config.save();
-        self.set_toast("已登出並清除本機儲存的 Cookie");
+        self.set_toast("已登出並清除 Cookie 與 Chrome 登入資料");
     }
 
     fn handle_async_events(&mut self, ctx: &egui::Context) {
@@ -523,66 +524,12 @@ impl eframe::App for AniPlayerApp {
 
                 // 3. Loading / Chrome Login / Notice overlay banner
                 if self.chrome_login_in_progress {
-                    let ext_path = extension_dir().display().to_string();
-                    let mut copy_ext = false;
-                    let mut open_manual = false;
-                    let mut cancel_login = false;
-                    egui::Area::new(egui::Id::new("chrome_login_card"))
-                        .fixed_pos(rect.center() - Vec2::new(260.0, 95.0))
-                        .show(ctx, |ui| {
-                            Frame::none()
-                                .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 240))
-                                .rounding(Rounding::same(10.0))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
-                                .inner_margin(Margin::same(18.0))
-                                .show(ui, |ui| {
-                                    ui.set_max_width(520.0);
-                                    ui.label(
-                                        RichText::new("🔑 已使用您的個人 Chrome 開啟登入頁面")
-                                            .strong()
-                                            .size(16.0)
-                                            .color(Color32::from_rgb(125, 211, 252)),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(
-                                            "若已安裝本專案附帶的 Chrome 擴充功能，登入後會自動同步 Cookie、關閉分頁並跳回播放。\n\
-                                            首次使用請在個人 Chrome 開啟 chrome://extensions → 開啟「開發人員模式」→「載入未封裝項目」選擇：",
-                                        )
-                                        .color(Color32::from_gray(225)),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new(&ext_path)
-                                            .monospace()
-                                            .size(12.0)
-                                            .color(Color32::from_rgb(110, 231, 183)),
-                                    );
-                                    ui.add_space(10.0);
-                                    ui.horizontal(|ui| {
-                                        if ui.button("📋 複製擴充功能路徑").clicked() {
-                                            copy_ext = true;
-                                        }
-                                        if ui.button("手動貼上 Cookie").clicked() {
-                                            open_manual = true;
-                                        }
-                                        if ui.button("✖ 取消").clicked() {
-                                            cancel_login = true;
-                                        }
-                                    });
-                                });
-                        });
-                    if copy_ext {
-                        ctx.copy_text(ext_path);
-                        self.set_toast("已複製 chrome-extension 路徑");
-                    }
-                    if open_manual {
-                        self.cancel_chrome_login();
-                        self.show_settings = true;
-                    }
-                    if cancel_login {
-                        self.cancel_chrome_login();
-                    }
+                    draw_center_badge(
+                        ui,
+                        rect,
+                        "🔑 請在開啟的 Chrome 視窗完成巴哈姆特登入，完成後將自動跳回並播放...",
+                        Color32::from_rgb(255, 196, 61),
+                    );
                 } else if self.loading || state.buffering {
                     let msg = if self.loading {
                         "正在解析動畫瘋串流與彈幕..."
