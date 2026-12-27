@@ -294,7 +294,8 @@ pub enum InterpMode {
     Off,
     SmoothGpu,
     UltraSmoothGpu,
-    BlendFilter,
+    FramerateBlend,
+    MotionFast,
 }
 
 impl Default for InterpMode {
@@ -308,15 +309,17 @@ impl InterpMode {
         Self::Off,
         Self::SmoothGpu,
         Self::UltraSmoothGpu,
-        Self::BlendFilter,
+        Self::FramerateBlend,
+        Self::MotionFast,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "關閉補幀",
-            Self::SmoothGpu => "GPU 流暢補幀（Oversample，推薦）",
+            Self::SmoothGpu => "GPU 流暢補幀（Linear，極低負擔）",
             Self::UltraSmoothGpu => "GPU 柔滑補幀（Sphinx）",
-            Self::BlendFilter => "輕量幀混合補幀（Blend）",
+            Self::FramerateBlend => "多執行緒平滑補幀（Framerate，場景防殘影）",
+            Self::MotionFast => "真實動態補償補幀（MCI 光流，效果最明顯）",
         }
     }
 }

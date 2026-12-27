@@ -310,7 +310,7 @@ impl MpvPlayer {
                 let _ = self.set_property_string("video-sync", "display-resample");
                 let _ = self.set_property_string("override-display-fps", &fps_num.to_string());
                 let _ = self.set_property_string("interpolation", "yes");
-                let _ = self.set_property_string("tscale", "oversample");
+                let _ = self.set_property_string("tscale", "linear");
             }
             InterpMode::UltraSmoothGpu => {
                 let _ = self.set_property_string("vf", "");
@@ -321,13 +321,24 @@ impl MpvPlayer {
                 let _ = self.set_property_string("tscale-blur", "0.6991556596428412");
                 let _ = self.set_property_string("tscale-radius", "1.05");
             }
-            InterpMode::BlendFilter => {
+            InterpMode::FramerateBlend => {
                 let _ = self.set_property_string("interpolation", "no");
                 let _ = self.set_property_string("video-sync", "audio");
                 let _ = self.set_property_string("override-display-fps", "0");
                 let _ = self.set_property_string(
                     "vf",
-                    &format!("lavfi=[minterpolate=fps={fps_num}:mi_mode=blend]"),
+                    &format!("lavfi=[framerate=fps={fps_num}:interp_start=0:interp_end=255:scene=8.2]"),
+                );
+            }
+            InterpMode::MotionFast => {
+                let _ = self.set_property_string("interpolation", "no");
+                let _ = self.set_property_string("video-sync", "audio");
+                let _ = self.set_property_string("override-display-fps", "0");
+                let _ = self.set_property_string(
+                    "vf",
+                    &format!(
+                        "lavfi=[minterpolate=fps={fps_num}:mi_mode=mci:mc_mode=obmc:me_mode=bilat:me=epzs:mb_size=16:search_param=16:scd=fdiff:scd_threshold=10]"
+                    ),
                 );
             }
         }
@@ -600,6 +611,8 @@ impl MpvPlayer {
             if was_scissor {
                 gl.enable(glow::SCISSOR_TEST);
             }
+            // Required by libmpv for `interpolation=yes` & `video-sync=display-resample` timing
+            (self.lib.render_context_report_swap)(render_ctx);
         }
     }
 

@@ -83,6 +83,7 @@ pub struct MpvLib {
     pub render_context_update: unsafe extern "C" fn(*mut mpv_render_context) -> u64,
     pub render_context_render:
         unsafe extern "C" fn(*mut mpv_render_context, *mut mpv_render_param) -> c_int,
+    pub render_context_report_swap: unsafe extern "C" fn(*mut mpv_render_context),
     pub render_context_free: unsafe extern "C" fn(*mut mpv_render_context),
 }
 
@@ -144,6 +145,8 @@ impl MpvLib {
         let render_context_render: Symbol<
             unsafe extern "C" fn(*mut mpv_render_context, *mut mpv_render_param) -> c_int,
         > = lib.get(b"mpv_render_context_render\0")?;
+        let render_context_report_swap: Symbol<unsafe extern "C" fn(*mut mpv_render_context)> =
+            lib.get(b"mpv_render_context_report_swap\0")?;
         let render_context_free: Symbol<unsafe extern "C" fn(*mut mpv_render_context)> =
             lib.get(b"mpv_render_context_free\0")?;
 
@@ -162,6 +165,7 @@ impl MpvLib {
             render_context_set_update_callback: *render_context_set_update_callback,
             render_context_update: *render_context_update,
             render_context_render: *render_context_render,
+            render_context_report_swap: *render_context_report_swap,
             render_context_free: *render_context_free,
             _lib: lib,
         })
