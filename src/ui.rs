@@ -14,8 +14,8 @@ use crate::enhance::{
 use crate::player::{MpvPlayer, PlaybackState};
 use crate::theme::{
     ACCENT, ACCENT_BRIGHT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CARD_HOVER, BG_ELEVATED, BG_GLASS,
-    BG_HEADER, BORDER_HOVER, BORDER_SUBTLE, GOLD, GOLD_BG, GREEN_OK, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    BG_HEADER, BG_THEATER, BORDER_HOVER, BORDER_SUBTLE, GOLD, GOLD_BG, GREEN_OK, TEAL, TEAL_SOFT,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::epaint::Shadow;
 use egui::{
@@ -1037,7 +1037,7 @@ impl eframe::App for AniPlayerApp {
 
         // Main Video + Danmu + Floating OSD Canvas
         egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(Color32::BLACK))
+            .frame(Frame::NONE.fill(BG_THEATER))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let resp = ui.allocate_rect(rect, Sense::click());
@@ -1100,22 +1100,22 @@ impl eframe::App for AniPlayerApp {
                     let stats = self.player.stats();
                     let render_fps = self.frame_times.len();
                     egui::Area::new(egui::Id::new("stats_hud"))
-                        .fixed_pos(rect.left_top() + Vec2::new(14.0, 14.0))
+                        .fixed_pos(rect.left_top() + Vec2::new(24.0, 24.0))
                         .show(ctx, |ui| {
                             Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(10, 12, 18, 210))
-                                .corner_radius(CornerRadius::same(8))
+                                .fill(BG_GLASS)
+                                .corner_radius(CornerRadius::same(12))
                                 .stroke(Stroke::new(
                                     1.0_f32,
-                                    Color32::from_rgba_unmultiplied(56, 189, 248, 120),
+                                    Color32::from_rgba_unmultiplied(94, 234, 212, 110),
                                 ))
-                                .inner_margin(Margin::symmetric(12, 8))
+                                .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new("📊 即時效能監控 (Ctrl+I 關閉)")
+                                        RichText::new("即時效能監控 · Ctrl+I")
                                             .strong()
                                             .size(12.5)
-                                            .color(Color32::from_rgb(125, 211, 252)),
+                                            .color(TEAL),
                                     );
                                     ui.add_space(4.0);
                                     let lines = [
@@ -1201,7 +1201,7 @@ impl AniPlayerApp {
             .frame(
                 Frame::NONE
                     .fill(BG_BASE)
-                    .inner_margin(Margin::symmetric(24, 18)),
+                    .inner_margin(Margin::symmetric(32, 22)),
             )
             .show(ctx, |ui| {
                 let total_count = self.home_cards.len();
@@ -1405,14 +1405,15 @@ impl AniPlayerApp {
                     self.request_cover(&card.cover_url);
                 }
 
-                // Recent updates use 16:9 horizontal episode thumbnails; search results use vertical posters.
+                // Recent updates use spacious 3-col 16:9 theater cards (32px page margin, 22px gutter);
+                // search results use vertical poster cards.
                 let (card_w, cover_h) = if is_search_mode {
-                    (186.0_f32, 236.0_f32)
+                    (192.0_f32, 244.0_f32)
                 } else {
-                    (272.0_f32, 146.25_f32) // (272 - 12) = 260 px width -> 260 / 146.25 = 16:9 exact!
+                    (320.0_f32, 173.25_f32) // (320 - 12) = 308 px width -> 308 / 173.25 = 16:9 exact!
                 };
                 let avail_w = ui.available_width();
-                let spacing = 14.0_f32;
+                let spacing = 22.0_f32;
                 let cols = (((avail_w + spacing) / (card_w + spacing)).floor() as usize).max(2);
 
                 let mut clicked_target: Option<String> = None;
@@ -1487,7 +1488,7 @@ impl AniPlayerApp {
             Stroke::new(1.0_f32, BORDER_SUBTLE)
         };
 
-        painter.rect(rect, CornerRadius::same(11), bg, border, StrokeKind::Outside);
+        painter.rect(rect, CornerRadius::same(12), bg, border, StrokeKind::Outside);
 
         // Cover area (exact 16:9 for recent episodes, portrait for search posters)
         let cover_rect = egui::Rect::from_min_size(
@@ -1499,7 +1500,7 @@ impl AniPlayerApp {
             let tex_size = tex.size_vec2();
             let tex_aspect = tex_size.x / tex_size.y.max(1.0);
             let rect_aspect = cover_rect.width() / cover_rect.height().max(1.0);
-            let uv = if tex_aspect > rect_aspect {
+            let mut uv = if tex_aspect > rect_aspect {
                 let keep = rect_aspect / tex_aspect;
                 let margin = (1.0 - keep) * 0.5;
                 egui::Rect::from_min_max(egui::pos2(margin, 0.0), egui::pos2(1.0 - margin, 1.0))
@@ -1508,6 +1509,15 @@ impl AniPlayerApp {
                 let margin = (1.0 - keep) * 0.5;
                 egui::Rect::from_min_max(egui::pos2(0.0, margin), egui::pos2(1.0, 1.0 - margin))
             };
+            // Subtle 1.03x hover zoom from Stitch DESIGN.md without shifting layout
+            if hovered {
+                let dx = uv.width() * 0.015;
+                let dy = uv.height() * 0.015;
+                uv = egui::Rect::from_min_max(
+                    egui::pos2(uv.min.x + dx, uv.min.y + dy),
+                    egui::pos2(uv.max.x - dx, uv.max.y - dy),
+                );
+            }
             painter.image(tex.id(), cover_rect, uv, Color32::WHITE);
         } else {
             painter.rect_filled(cover_rect, CornerRadius::same(8), BG_ELEVATED);
@@ -1537,18 +1547,18 @@ impl AniPlayerApp {
             );
         }
 
-        // Hover play circle overlay
+        // Hover play circle overlay (Cinema Crimson accent)
         if hovered {
             painter.rect_filled(
                 cover_rect,
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+                CornerRadius::same(8),
+                Color32::from_rgba_unmultiplied(16, 13, 15, 70),
             );
             let center = cover_rect.center();
             painter.circle_filled(
                 center,
-                21.0,
-                Color32::from_rgba_unmultiplied(0, 180, 216, 225),
+                22.0,
+                Color32::from_rgba_unmultiplied(243, 93, 109, 232),
             );
             painter.text(
                 center + Vec2::new(1.5, 0.0),
@@ -1626,8 +1636,8 @@ impl AniPlayerApp {
             );
             painter.rect_filled(
                 ep_rect,
-                CornerRadius::same(6),
-                Color32::from_rgba_unmultiplied(0, 160, 200, 232),
+                CornerRadius::same(99),
+                Color32::from_rgba_unmultiplied(243, 93, 109, 228),
             );
             painter.galley(
                 egui::pos2(
@@ -1912,14 +1922,35 @@ impl AniPlayerApp {
                                     self.show_stats_hud = !self.show_stats_hud;
                                 }
 
-                                // Enhancement (Anime4K / Target Res / Frame Interpolation) toggle
+                                // Enhancement (Anime4K / Target Res / Frame Interpolation) toggle (Cool Teal highlight)
                                 let enh_label = format!(
                                     "{} · {} · {}",
                                     self.config.upscale_mode.short_label(),
                                     self.config.target_resolution.short_label(),
                                     self.config.target_fps.short_label()
                                 );
-                                if pill_tab(ui, self.show_enhance_popup, &enh_label)
+                                let enh_btn = egui::Button::new(
+                                    RichText::new(enh_label)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(if self.show_enhance_popup {
+                                            Color32::WHITE
+                                        } else {
+                                            TEAL
+                                        }),
+                                )
+                                .fill(if self.show_enhance_popup {
+                                    Color32::from_rgba_unmultiplied(94, 234, 212, 72)
+                                } else {
+                                    TEAL_SOFT
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(94, 234, 212, 110),
+                                ))
+                                .corner_radius(CornerRadius::same(99));
+                                if ui
+                                    .add(enh_btn)
                                     .on_hover_text("Anime4K 超解析度與補幀設定 (E)")
                                     .clicked()
                                 {
@@ -2271,16 +2302,16 @@ fn pill_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
         .color(if selected { Color32::WHITE } else { TEXT_SECONDARY });
     let btn = egui::Button::new(if selected { text.strong() } else { text })
         .fill(if selected {
-            Color32::from_rgba_unmultiplied(0, 180, 216, 56)
+            Color32::from_rgba_unmultiplied(243, 93, 109, 58)
         } else {
             Color32::TRANSPARENT
         })
         .stroke(if selected {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 211, 240, 130))
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 179, 181, 130))
         } else {
             Stroke::NONE
         })
-        .corner_radius(CornerRadius::same(7));
+        .corner_radius(CornerRadius::same(99));
     ui.add(btn)
 }
 
