@@ -24,6 +24,16 @@ pub const MPV_RENDER_PARAM_FLIP_Y: c_int = 4;
 
 pub const MPV_RENDER_UPDATE_FRAME: u64 = 1;
 
+pub const MPV_EVENT_NONE: c_int = 0;
+
+#[repr(C)]
+pub struct mpv_event {
+    pub event_id: c_int,
+    pub error: c_int,
+    pub reply_userdata: u64,
+    pub data: *mut c_void,
+}
+
 #[repr(C)]
 pub struct mpv_render_param {
     pub param_type: c_int,
@@ -62,6 +72,7 @@ pub struct MpvLib {
     pub command: unsafe extern "C" fn(*mut mpv_handle, *const *const c_char) -> c_int,
     pub command_async:
         unsafe extern "C" fn(*mut mpv_handle, u64, *const *const c_char) -> c_int,
+    pub wait_event: unsafe extern "C" fn(*mut mpv_handle, c_double) -> *mut mpv_event,
     pub render_context_create: unsafe extern "C" fn(
         *mut *mut mpv_render_context,
         *mut mpv_handle,
@@ -116,6 +127,8 @@ impl MpvLib {
         let command_async: Symbol<
             unsafe extern "C" fn(*mut mpv_handle, u64, *const *const c_char) -> c_int,
         > = lib.get(b"mpv_command_async\0")?;
+        let wait_event: Symbol<unsafe extern "C" fn(*mut mpv_handle, c_double) -> *mut mpv_event> =
+            lib.get(b"mpv_wait_event\0")?;
         let render_context_create: Symbol<
             unsafe extern "C" fn(
                 *mut *mut mpv_render_context,
@@ -144,6 +157,7 @@ impl MpvLib {
             get_property: *get_property,
             command: *command,
             command_async: *command_async,
+            wait_event: *wait_event,
             render_context_create: *render_context_create,
             render_context_set_update_callback: *render_context_set_update_callback,
             render_context_update: *render_context_update,

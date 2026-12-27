@@ -3,9 +3,9 @@
 use crate::api::{ANI_ORIGIN, ANI_REFERER};
 use crate::mpv_ffi::{
     gl_get_proc_address, mpv_handle, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context,
-    mpv_render_param, MpvLib, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG, MPV_RENDER_PARAM_API_TYPE,
-    MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID, MPV_RENDER_PARAM_OPENGL_FBO,
-    MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
+    mpv_render_param, MpvLib, MPV_EVENT_NONE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
+    MPV_RENDER_PARAM_API_TYPE, MPV_RENDER_PARAM_FLIP_Y, MPV_RENDER_PARAM_INVALID,
+    MPV_RENDER_PARAM_OPENGL_FBO, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, MPV_RENDER_UPDATE_FRAME,
 };
 use anyhow::{anyhow, Result};
 use egui_glow::glow::{self, HasContext};
@@ -83,7 +83,10 @@ impl MpvPlayer {
         };
 
         player.set_option("vo", "libmpv")?;
-        player.set_option("hwdec", "vaapi,auto-copy,no")?;
+        // Use copy-back hwdec (vaapi-copy / auto-copy) so libmpv never attempts unsafe
+        // zero-copy EGL/DMA-BUF interop without a Wayland/X11 display handle.
+        player.set_option("hwdec", "vaapi-copy,auto-copy,no")?;
+        let _ = player.set_option("gpu-hwdec-interop", "no");
         player.set_option("keep-open", "yes")?;
         player.set_option("idle", "yes")?;
         player.set_option("cache", "yes")?;
@@ -224,6 +227,18 @@ impl MpvPlayer {
         }
     }
 
+    /// Drain pending libmpv events so the internal event queue never overflows.
+    pub fn drain_events(&self) {
+        unsafe {
+            for _ in 0..64 {
+                let ev = (self.lib.wait_event)(self.handle, 0.0);
+                if ev.is_null() || (*ev).event_id == MPV_EVENT_NONE {
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn state(&self) -> PlaybackState {
         unsafe {
             PlaybackState {
@@ -263,7 +278,7 @@ impl MpvPlayer {
         info: egui::PaintCallbackInfo,
     ) {
         let vp = info.viewport_in_pixels();
-        if vp.width_px <= 0 || vp.height_px <= 0 {
+        if vp.width_px <= 0 || vp.height_px <= 0 || vp.width_px > 8192 || vp.height_px > 8192 {
             return;
         }
 
@@ -360,15 +375,21 @@ impl MpvPlayer {
                         Some(tex),
                         0,
                     );
+                    let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
                     gl.bind_framebuffer(glow::FRAMEBUFFER, None);
                     gl.bind_texture(glow::TEXTURE_2D, None);
 
-                    state.fbo = Some(GlFbo {
-                        fbo,
-                        tex,
-                        width: vp.width_px,
-                        height: vp.height_px,
-                    });
+                    if status == glow::FRAMEBUFFER_COMPLETE {
+                        state.fbo = Some(GlFbo {
+                            fbo,
+                            tex,
+                            width: vp.width_px,
+                            height: vp.height_px,
+                        });
+                    } else {
+                        gl.delete_framebuffer(fbo);
+                        gl.delete_texture(tex);
+                    }
                 }
             }
         }
@@ -417,6 +438,7 @@ impl MpvPlayer {
 
         // 4. Blit offscreen FBO into the exact egui viewport rect on the default framebuffer
         unsafe {
+            let was_scissor = gl.is_enabled(glow::SCISSOR_TEST);
             gl.disable(glow::SCISSOR_TEST);
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo.fbo));
             gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, None);
@@ -433,6 +455,9 @@ impl MpvPlayer {
                 glow::LINEAR,
             );
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            if was_scissor {
+                gl.enable(glow::SCISSOR_TEST);
+            }
         }
     }
 

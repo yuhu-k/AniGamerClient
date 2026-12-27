@@ -56,7 +56,23 @@ fn load_system_cjk_font(ctx: &egui::Context) {
     }
 }
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let report = format!("PANIC: {info}\nBacktrace:\n{bt}\n");
+        eprintln!("{report}");
+        if let Some(dir) = dirs::data_local_dir() {
+            let log_dir = dir.join("ani-gamer-client");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let _ = std::fs::write(log_dir.join("crash.log"), report);
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() -> Result<()> {
+    install_panic_hook();
     let cli = Cli::parse();
     let config = AppConfig::load();
 

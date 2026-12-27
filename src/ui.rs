@@ -48,7 +48,9 @@ pub struct AniPlayerApp {
     show_settings: bool,
     show_danmu_popup: bool,
     is_fullscreen: bool,
+    cursor_hidden: bool,
     last_mouse_move: Instant,
+    last_pointer_pos: Option<egui::Pos2>,
 
     // Settings editor draft
     draft_cookie: String,
@@ -97,7 +99,9 @@ impl AniPlayerApp {
             show_settings: false,
             show_danmu_popup: false,
             is_fullscreen: false,
+            cursor_hidden: false,
             last_mouse_move: Instant::now(),
+            last_pointer_pos: None,
             draft_cookie,
             draft_ua,
             dragging_seek: false,
@@ -335,10 +339,23 @@ impl AniPlayerApp {
 
 impl eframe::App for AniPlayerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.player.drain_events();
         self.handle_async_events(ctx);
 
-        // Track pointer movement for OSD auto-hide
-        if ctx.input(|i| i.pointer.delta().length_sq() > 0.5 || i.pointer.any_down()) {
+        // Track pointer movement (works on both Wayland & X11) for OSD & cursor auto-hide
+        let pointer_moved = ctx.input(|i| {
+            let pos = i.pointer.hover_pos().or_else(|| i.pointer.interact_pos());
+            let pos_changed = match (pos, self.last_pointer_pos) {
+                (Some(a), Some(b)) => a.distance_sq(b) > 1.0,
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if pos.is_some() {
+                self.last_pointer_pos = pos;
+            }
+            pos_changed || i.pointer.delta().length_sq() > 0.5 || i.pointer.any_down()
+        });
+        if pointer_moved {
             self.last_mouse_move = Instant::now();
         }
 
@@ -354,7 +371,18 @@ impl eframe::App for AniPlayerApp {
             || self.last_mouse_move.elapsed() < Duration::from_secs(3)
             || state.paused
             || self.show_danmu_popup
+            || self.show_settings
             || self.dragging_seek;
+
+        // Auto-hide mouse cursor in fullscreen when OSD hides
+        let should_hide_cursor = self.is_fullscreen && !osd_visible;
+        if should_hide_cursor {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        if should_hide_cursor != self.cursor_hidden {
+            self.cursor_hidden = should_hide_cursor;
+            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!should_hide_cursor));
+        }
 
         // Top navigation bar (hidden in idle fullscreen)
         if !self.is_fullscreen || osd_visible {
