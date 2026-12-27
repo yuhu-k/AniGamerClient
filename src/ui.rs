@@ -9,8 +9,8 @@ use crate::config::AppConfig;
 use crate::danmu::DanmuEngine;
 use crate::player::{MpvPlayer, PlaybackState};
 use egui::{
-    Align, Color32, ColorImage, Frame, Key, Layout, Margin, RichText, Rounding, ScrollArea, Sense,
-    Slider, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
+    Sense, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -576,9 +576,9 @@ impl eframe::App for AniPlayerApp {
         if self.view_mode == ViewMode::Home || !self.is_fullscreen || osd_visible {
             egui::TopBottomPanel::top("top_bar")
                 .frame(
-                    Frame::none()
+                    Frame::NONE
                         .fill(Color32::from_rgb(18, 20, 26))
-                        .inner_margin(Margin::symmetric(10.0, 6.0)),
+                        .inner_margin(Margin::symmetric(10, 6)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -707,9 +707,9 @@ impl eframe::App for AniPlayerApp {
                 .default_width(210.0)
                 .resizable(true)
                 .frame(
-                    Frame::none()
+                    Frame::NONE
                         .fill(Color32::from_rgb(20, 22, 28))
-                        .inner_margin(Margin::same(10.0)),
+                        .inner_margin(Margin::same(10)),
                 )
                 .show(ctx, |ui| {
                     ui.heading(RichText::new("集數列表").size(16.0).color(Color32::WHITE));
@@ -744,7 +744,7 @@ impl eframe::App for AniPlayerApp {
 
         // Main Video + Danmu + Floating OSD Canvas
         egui::CentralPanel::default()
-            .frame(Frame::none().fill(Color32::BLACK))
+            .frame(Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let resp = ui.allocate_rect(rect, Sense::click());
@@ -808,10 +808,10 @@ impl eframe::App for AniPlayerApp {
                         egui::Area::new(egui::Id::new("toast_area"))
                             .fixed_pos(rect.left_top() + Vec2::new(16.0, 16.0))
                             .show(ctx, |ui| {
-                                Frame::none()
+                                Frame::NONE
                                     .fill(Color32::from_rgba_unmultiplied(15, 18, 24, 215))
-                                    .rounding(Rounding::same(6.0))
-                                    .inner_margin(Margin::symmetric(12.0, 6.0))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(12, 6))
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(text).color(Color32::WHITE));
                                     });
@@ -843,9 +843,9 @@ impl AniPlayerApp {
     fn draw_home_view(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default()
             .frame(
-                Frame::none()
+                Frame::NONE
                     .fill(Color32::from_rgb(14, 16, 22))
-                    .inner_margin(Margin::symmetric(18.0, 14.0)),
+                    .inner_margin(Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
                 let total_count = self.home_cards.len();
@@ -1107,11 +1107,11 @@ impl AniPlayerApp {
                         egui::Area::new(egui::Id::new("home_toast_area"))
                             .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
                             .show(ctx, |ui| {
-                                Frame::none()
+                                Frame::NONE
                                     .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 230))
-                                    .rounding(Rounding::same(6.0))
+                                    .corner_radius(CornerRadius::same(6))
                                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
-                                    .inner_margin(Margin::symmetric(12.0, 6.0))
+                                    .inner_margin(Margin::symmetric(12, 6))
                                     .show(ui, |ui| {
                                         ui.label(RichText::new(text).color(Color32::WHITE));
                                     });
@@ -1150,7 +1150,7 @@ impl AniPlayerApp {
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
         };
 
-        painter.rect(rect, Rounding::same(8.0), bg, border);
+        painter.rect(rect, CornerRadius::same(8), bg, border, StrokeKind::Outside);
 
         // Cover area (exact 16:9 for recent episodes, portrait for search posters)
         let cover_rect = egui::Rect::from_min_size(
@@ -1174,7 +1174,11 @@ impl AniPlayerApp {
             };
             painter.image(tex.id(), cover_rect, uv, Color32::WHITE);
         } else {
-            painter.rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(30, 34, 44));
+            painter.rect_filled(
+                cover_rect,
+                CornerRadius::same(6),
+                Color32::from_rgb(30, 34, 44),
+            );
             painter.text(
                 cover_rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -1198,7 +1202,7 @@ impl AniPlayerApp {
             );
             painter.rect_filled(
                 pill_rect,
-                Rounding::same(4.0),
+                CornerRadius::same(4),
                 Color32::from_rgba_unmultiplied(0, 0, 0, 180),
             );
             painter.text(
@@ -1218,7 +1222,7 @@ impl AniPlayerApp {
             );
             painter.rect_filled(
                 fav_rect,
-                Rounding::same(4.0),
+                CornerRadius::same(4),
                 Color32::from_rgba_unmultiplied(180, 120, 0, 225),
             );
             painter.text(
@@ -1239,7 +1243,7 @@ impl AniPlayerApp {
             );
             painter.rect_filled(
                 ep_rect,
-                Rounding::same(4.0),
+                CornerRadius::same(4),
                 Color32::from_rgba_unmultiplied(0, 145, 185, 225),
             );
             painter.text(
@@ -1277,11 +1281,11 @@ impl AniPlayerApp {
         egui::Area::new(egui::Id::new("osd_bar"))
             .fixed_pos(bar_pos)
             .show(ctx, |ui| {
-                Frame::none()
+                Frame::NONE
                     .fill(Color32::from_rgba_unmultiplied(14, 16, 22, 220))
-                    .rounding(Rounding::same(10.0))
+                    .corner_radius(CornerRadius::same(10))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
-                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .inner_margin(Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.set_width(bar_width - 24.0);
 
@@ -1567,11 +1571,11 @@ fn draw_center_badge(ui: &mut egui::Ui, rect: egui::Rect, text: &str, accent: Co
     egui::Area::new(egui::Id::new("center_badge"))
         .fixed_pos(rect.center() - Vec2::new(140.0, 24.0))
         .show(ui.ctx(), |ui| {
-            Frame::none()
+            Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(15, 18, 24, 225))
-                .rounding(Rounding::same(8.0))
+                .corner_radius(CornerRadius::same(8))
                 .stroke(Stroke::new(1.0_f32, accent))
-                .inner_margin(Margin::symmetric(18.0, 10.0))
+                .inner_margin(Margin::symmetric(18, 10))
                 .show(ui, |ui| {
                     ui.label(RichText::new(text).color(Color32::WHITE).size(15.0));
                 });
@@ -1588,11 +1592,11 @@ fn draw_notice_card(
     egui::Area::new(egui::Id::new("notice_card"))
         .fixed_pos(rect.center() - Vec2::new(240.0, 70.0))
         .show(ui.ctx(), |ui| {
-            Frame::none()
+            Frame::NONE
                 .fill(Color32::from_rgba_unmultiplied(22, 24, 32, 238))
-                .rounding(Rounding::same(10.0))
+                .corner_radius(CornerRadius::same(10))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(240, 165, 0)))
-                .inner_margin(Margin::same(18.0))
+                .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
                     ui.set_max_width(480.0);
                     ui.label(

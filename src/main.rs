@@ -41,7 +41,7 @@ fn load_system_cjk_font(ctx: &egui::Context) {
                 let mut fonts = egui::FontDefinitions::default();
                 fonts.font_data.insert(
                     "cjk_fallback".to_owned(),
-                    egui::FontData::from_owned(bytes),
+                    Arc::new(egui::FontData::from_owned(bytes)),
                 );
                 if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                     family.push("cjk_fallback".to_owned());
