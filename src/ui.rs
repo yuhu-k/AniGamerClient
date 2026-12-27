@@ -12,6 +12,12 @@ use crate::enhance::{
     UpscaleMode,
 };
 use crate::player::{MpvPlayer, PlaybackState};
+use crate::theme::{
+    ACCENT, ACCENT_BRIGHT, ACCENT_SOFT, BG_BASE, BG_CARD, BG_CARD_HOVER, BG_ELEVATED, BG_GLASS,
+    BG_HEADER, BORDER_HOVER, BORDER_SUBTLE, GOLD, GOLD_BG, GREEN_OK, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY,
+};
+use egui::epaint::Shadow;
 use egui::{
     Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
     Sense, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
@@ -789,106 +795,139 @@ impl eframe::App for AniPlayerApp {
             egui::TopBottomPanel::top("top_bar")
                 .frame(
                     Frame::NONE
-                        .fill(Color32::from_rgb(18, 20, 26))
-                        .inner_margin(Margin::symmetric(10, 6)),
+                        .fill(BG_HEADER)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(Margin::symmetric(16, 10)),
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        let home_btn = ui.selectable_label(
-                            self.view_mode == ViewMode::Home,
-                            RichText::new("🏠 首頁")
-                                .strong()
-                                .color(Color32::from_rgb(0, 180, 216)),
-                        );
-                        if home_btn.clicked() {
-                            if self.view_mode == ViewMode::Player {
-                                self.player.set_paused(true);
-                            }
-                            self.view_mode = ViewMode::Home;
-                            if self.home_cards.is_empty() && !self.home_loading {
-                                self.trigger_load_home();
-                            }
-                        }
+                        ui.spacing_mut().item_spacing.x = 10.0;
 
-                        if self.current_sn.is_some() || self.master_url.is_some() {
-                            let player_btn = ui.selectable_label(
-                                self.view_mode == ViewMode::Player,
-                                RichText::new("▶ 播放器").strong(),
-                            );
-                            if player_btn.clicked() {
-                                self.view_mode = ViewMode::Player;
-                            }
-                        }
+                        // Brand mark
+                        Frame::NONE
+                            .fill(ACCENT_SOFT)
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 180, 216, 90)))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("▶ 動畫瘋")
+                                        .strong()
+                                        .size(14.0)
+                                        .color(ACCENT_BRIGHT),
+                                );
+                            });
 
+                        // Segmented nav switcher
+                        Frame::NONE
+                            .fill(BG_CARD)
+                            .corner_radius(CornerRadius::same(9))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .inner_margin(Margin::same(3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    if pill_tab(ui, self.view_mode == ViewMode::Home, "首頁").clicked() {
+                                        if self.view_mode == ViewMode::Player {
+                                            self.player.set_paused(true);
+                                        }
+                                        self.view_mode = ViewMode::Home;
+                                        if self.home_cards.is_empty() && !self.home_loading {
+                                            self.trigger_load_home();
+                                        }
+                                    }
+                                    if self.current_sn.is_some() || self.master_url.is_some() {
+                                        if pill_tab(ui, self.view_mode == ViewMode::Player, "播放器")
+                                            .clicked()
+                                        {
+                                            self.view_mode = ViewMode::Player;
+                                        }
+                                    }
+                                });
+                            });
+
+                        // Unified Search / URL / SN bar
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.input_text)
-                                .hint_text("搜尋動畫名稱、輸入 sn (如 53391) 或網址...")
-                                .desired_width(300.0),
+                                .hint_text("搜尋動畫名稱、輸入 sn（如 53391）或網址...")
+                                .margin(Margin::symmetric(12, 6))
+                                .desired_width(320.0),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             self.handle_top_bar_submit();
                         }
 
-                        if ui
-                            .button(if self.loading || self.search_loading {
+                        let submit_btn = egui::Button::new(
+                            RichText::new(if self.loading || self.search_loading {
                                 "載入中..."
                             } else {
-                                "搜尋 / 播放"
+                                "搜尋"
                             })
-                            .clicked()
-                        {
+                            .color(Color32::WHITE)
+                            .strong(),
+                        )
+                        .fill(ACCENT)
+                        .corner_radius(CornerRadius::same(8));
+                        if ui.add(submit_btn).clicked() {
                             self.handle_top_bar_submit();
                         }
 
                         if self.view_mode == ViewMode::Player {
-                            ui.separator();
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(&self.title)
-                                    .color(Color32::from_gray(230))
-                                    .strong(),
+                                    .color(TEXT_PRIMARY)
+                                    .strong()
+                                    .size(14.0),
                             );
                         }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("⚙ 設定").clicked() {
+                            if ui.button("設定").clicked() {
                                 self.draft_cookie = self.config.cookie.clone();
                                 self.draft_ua = self.config.user_agent.clone();
                                 self.show_settings = true;
                             }
 
                             if self.chrome_login_in_progress {
-                                if ui.button("✖ 取消登入").clicked() {
+                                if ui.button("取消登入").clicked() {
                                     self.cancel_chrome_login();
                                 }
                                 ui.label(
-                                    RichText::new("等待 Chrome 登入中...")
-                                        .color(Color32::from_rgb(255, 196, 61)),
+                                    RichText::new("等待 Chrome 登入...")
+                                        .color(GOLD)
+                                        .size(12.5),
                                 );
                             } else if let Some(ref uid) = self.baha_id.clone() {
                                 ui.menu_button(
-                                    RichText::new(format!("👤 {uid}"))
-                                        .color(Color32::from_rgb(110, 231, 183)),
+                                    RichText::new(format!("● {uid}")).color(GREEN_OK).strong(),
                                     |ui| {
-                                        if ui.button("🔄 用 Chrome 重新登入 / 刷新 Cookie").clicked() {
+                                        if ui.button("用 Chrome 重新登入 / 刷新 Cookie").clicked() {
                                             ui.close_menu();
                                             self.start_chrome_login();
                                         }
-                                        if ui.button("🚪 登出並清除 Cookie").clicked() {
+                                        if ui.button("登出並清除 Cookie").clicked() {
                                             ui.close_menu();
                                             self.logout();
                                         }
                                     },
                                 );
-                            } else if ui
-                                .button(
-                                    RichText::new("🔑 Chrome 登入")
-                                        .color(Color32::from_rgb(125, 211, 252))
+                            } else {
+                                let login_btn = egui::Button::new(
+                                    RichText::new("Chrome 登入")
+                                        .color(ACCENT_BRIGHT)
                                         .strong(),
                                 )
-                                .on_hover_text("開啟專屬 Chrome 完成巴哈姆特登入後自動同步 Cookie 並跳回")
-                                .clicked()
-                            {
-                                self.start_chrome_login();
+                                .fill(ACCENT_SOFT)
+                                .stroke(Stroke::new(1.0_f32, ACCENT))
+                                .corner_radius(CornerRadius::same(8));
+                                if ui
+                                    .add(login_btn)
+                                    .on_hover_text("開啟專屬 Chrome 完成巴哈姆特登入並自動同步 Cookie")
+                                    .clicked()
+                                {
+                                    self.start_chrome_login();
+                                }
                             }
 
                             if self.view_mode == ViewMode::Player {
@@ -897,7 +936,7 @@ impl eframe::App for AniPlayerApp {
                                 } else {
                                     format!("集數 ({})", self.episodes.len())
                                 };
-                                if ui.selectable_label(self.show_sidebar, ep_label).clicked() {
+                                if pill_tab(ui, self.show_sidebar, &ep_label).clicked() {
                                     self.show_sidebar = !self.show_sidebar;
                                 }
                             }
@@ -915,37 +954,77 @@ impl eframe::App for AniPlayerApp {
             return;
         }
 
-        // Optional right episode sidebar
+        // Optional right episode sidebar (clean 4-column pill grid)
         if self.show_sidebar && !self.is_fullscreen {
             egui::SidePanel::right("episode_sidebar")
-                .default_width(210.0)
+                .default_width(248.0)
                 .resizable(true)
                 .frame(
                     Frame::NONE
-                        .fill(Color32::from_rgb(20, 22, 28))
-                        .inner_margin(Margin::same(10)),
+                        .fill(BG_HEADER)
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(Margin::same(14)),
                 )
                 .show(ctx, |ui| {
-                    ui.heading(RichText::new("集數列表").size(16.0).color(Color32::WHITE));
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("集數列表")
+                                .size(15.5)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("共 {} 集", self.episodes.len()))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
                     ui.separator();
+                    ui.add_space(8.0);
 
                     if self.episodes.is_empty() {
-                        ui.label(
-                            RichText::new("尚未偵測到集數列表")
-                                .color(Color32::from_gray(140)),
-                        );
+                        ui.label(RichText::new("尚未偵測到集數列表").color(TEXT_MUTED));
                     } else {
                         ScrollArea::vertical().show(ui, |ui| {
                             let mut clicked_sn: Option<(String, String)> = None;
-                            for ep in &self.episodes {
-                                let label = format!("第 {} 集", ep.label);
-                                let resp = ui.add_sized(
-                                    Vec2::new(ui.available_width(), 28.0),
-                                    egui::SelectableLabel::new(ep.active, label),
-                                );
-                                if resp.clicked() {
-                                    clicked_sn = Some((ep.sn.clone(), ep.label.clone()));
-                                }
+                            let avail = ui.available_width();
+                            let cols = ((avail / 54.0).floor() as usize).clamp(3, 6);
+                            let chip_w = (avail - (cols as f32 - 1.0) * 6.0) / cols as f32;
+
+                            for row in self.episodes.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    for ep in row {
+                                        let btn = egui::Button::new(
+                                            RichText::new(&ep.label)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(if ep.active {
+                                                    Color32::WHITE
+                                                } else {
+                                                    TEXT_PRIMARY
+                                                }),
+                                        )
+                                        .fill(if ep.active { ACCENT } else { BG_CARD })
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            if ep.active { ACCENT_BRIGHT } else { BORDER_SUBTLE },
+                                        ))
+                                        .corner_radius(CornerRadius::same(7));
+
+                                        if ui
+                                            .add_sized(Vec2::new(chip_w, 30.0), btn)
+                                            .on_hover_text(format!("第 {} 集", ep.label))
+                                            .clicked()
+                                        {
+                                            clicked_sn = Some((ep.sn.clone(), ep.label.clone()));
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
                             }
                             if let Some((sn, label)) = clicked_sn {
                                 self.set_toast(format!("載入第 {label} 集"));
@@ -1121,75 +1200,82 @@ impl AniPlayerApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::NONE
-                    .fill(Color32::from_rgb(14, 16, 22))
-                    .inner_margin(Margin::symmetric(18, 14)),
+                    .fill(BG_BASE)
+                    .inner_margin(Margin::symmetric(24, 18)),
             )
             .show(ctx, |ui| {
                 let total_count = self.home_cards.len();
                 let fav_count = self.home_cards.iter().filter(|c| c.is_favorite).count();
 
-                // Header bar: title + All / Favorites / Search tabs + full-site search box + refresh
+                // Hero section header: clean title + segmented filter pills + refresh
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 14.0;
+
                     let heading_text = if self.home_filter == HomeFilter::Search {
-                        format!("搜尋結果：「{}」", self.search_keyword_active)
+                        format!("搜尋結果 · {}", self.search_keyword_active)
+                    } else if self.home_filter == HomeFilter::Favorites {
+                        "我的收藏更新".to_string()
                     } else {
                         "近期更新動畫".to_string()
                     };
                     ui.label(
                         RichText::new(heading_text)
-                            .size(20.0)
+                            .size(22.0)
                             .strong()
-                            .color(Color32::WHITE),
+                            .color(TEXT_PRIMARY),
                     );
-                    ui.add_space(12.0);
 
-                    if ui
-                        .selectable_label(
-                            self.home_filter == HomeFilter::All,
-                            RichText::new(format!("📺 全部 ({total_count})")).size(14.0),
-                        )
-                        .clicked()
-                    {
-                        self.home_filter = HomeFilter::All;
-                        self.home_error = None;
-                    }
+                    // Segmented filter pill bar
+                    Frame::NONE
+                        .fill(BG_CARD)
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if pill_tab(
+                                    ui,
+                                    self.home_filter == HomeFilter::All,
+                                    &format!("全部更新  {total_count}"),
+                                )
+                                .clicked()
+                                {
+                                    self.home_filter = HomeFilter::All;
+                                    self.home_error = None;
+                                }
 
-                    if ui
-                        .selectable_label(
-                            self.home_filter == HomeFilter::Favorites,
-                            RichText::new(format!("⭐ 只看我的收藏 ({fav_count})"))
-                                .size(14.0)
-                                .color(Color32::from_rgb(251, 191, 36)),
-                        )
-                        .clicked()
-                    {
-                        self.home_filter = HomeFilter::Favorites;
-                        self.home_error = None;
-                    }
+                                if pill_tab(
+                                    ui,
+                                    self.home_filter == HomeFilter::Favorites,
+                                    &format!("★ 我的收藏  {fav_count}"),
+                                )
+                                .clicked()
+                                {
+                                    self.home_filter = HomeFilter::Favorites;
+                                    self.home_error = None;
+                                }
 
-                    if !self.search_keyword_active.is_empty() {
-                        if ui
-                            .selectable_label(
-                                self.home_filter == HomeFilter::Search,
-                                RichText::new(format!("🔍 搜尋 ({})", self.search_results.len()))
-                                    .size(14.0)
-                                    .color(Color32::from_rgb(125, 211, 252)),
-                            )
-                            .clicked()
-                        {
-                            self.home_filter = HomeFilter::Search;
-                        }
-                    }
+                                if !self.search_keyword_active.is_empty()
+                                    && pill_tab(
+                                        ui,
+                                        self.home_filter == HomeFilter::Search,
+                                        &format!("搜尋結果  {}", self.search_results.len()),
+                                    )
+                                    .clicked()
+                                {
+                                    self.home_filter = HomeFilter::Search;
+                                }
+                            });
+                        });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .button(if self.home_loading {
-                                "更新中..."
-                            } else {
-                                "🔄 重新整理"
-                            })
-                            .clicked()
-                        {
+                        let refresh_label = if self.home_loading || self.search_loading {
+                            "更新中..."
+                        } else {
+                            "重新整理"
+                        };
+                        if ui.button(refresh_label).clicked() {
                             if self.home_filter == HomeFilter::Search
                                 && !self.search_keyword_active.is_empty()
                             {
@@ -1199,32 +1285,10 @@ impl AniPlayerApp {
                                 self.trigger_load_home();
                             }
                         }
-
-                        if ui
-                            .button(if self.search_loading {
-                                "搜尋中..."
-                            } else {
-                                "🔍 搜尋"
-                            })
-                            .clicked()
-                        {
-                            self.trigger_search();
-                        }
-
-                        let search_resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.home_search)
-                                .hint_text("搜尋動畫瘋全站（按 Enter）...")
-                                .desired_width(220.0),
-                        );
-                        if search_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            self.trigger_search();
-                        }
                     });
                 });
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(10.0);
+                ui.add_space(16.0);
 
                 if self.chrome_login_in_progress {
                     ui.centered_and_justified(|ui| {
@@ -1405,7 +1469,7 @@ impl AniPlayerApp {
         width: f32,
         cover_h: f32,
     ) -> bool {
-        let total_h = cover_h + 54.0;
+        let total_h = cover_h + 58.0;
 
         let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::click());
         let hovered = resp.hovered();
@@ -1414,20 +1478,16 @@ impl AniPlayerApp {
         }
 
         let painter = ui.painter();
-        let bg = if hovered {
-            Color32::from_rgb(32, 37, 48)
-        } else {
-            Color32::from_rgb(22, 25, 33)
-        };
+        let bg = if hovered { BG_CARD_HOVER } else { BG_CARD };
         let border = if hovered {
-            Stroke::new(1.5_f32, Color32::from_rgb(56, 189, 248))
+            Stroke::new(1.5_f32, BORDER_HOVER)
         } else if card.is_favorite {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 130))
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 176, 38, 120))
         } else {
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+            Stroke::new(1.0_f32, BORDER_SUBTLE)
         };
 
-        painter.rect(rect, CornerRadius::same(8), bg, border, StrokeKind::Outside);
+        painter.rect(rect, CornerRadius::same(11), bg, border, StrokeKind::Outside);
 
         // Cover area (exact 16:9 for recent episodes, portrait for search posters)
         let cover_rect = egui::Rect::from_min_size(
@@ -1436,7 +1496,6 @@ impl AniPlayerApp {
         );
 
         if let Some(tex) = self.cover_textures.get(&card.cover_url) {
-            // Preserve aspect ratio with center-crop UV so thumbnails never stretch
             let tex_size = tex.size_vec2();
             let tex_aspect = tex_size.x / tex_size.y.max(1.0);
             let rect_aspect = cover_rect.width() / cover_rect.height().max(1.0);
@@ -1451,17 +1510,52 @@ impl AniPlayerApp {
             };
             painter.image(tex.id(), cover_rect, uv, Color32::WHITE);
         } else {
-            painter.rect_filled(
-                cover_rect,
-                CornerRadius::same(6),
-                Color32::from_rgb(30, 34, 44),
-            );
+            painter.rect_filled(cover_rect, CornerRadius::same(8), BG_ELEVATED);
             painter.text(
                 cover_rect.center(),
                 egui::Align2::CENTER_CENTER,
                 "載入封面...",
                 egui::FontId::proportional(12.0),
-                Color32::from_gray(130),
+                TEXT_MUTED,
+            );
+        }
+
+        // Subtle bottom gradient scrim so episode pill pops cleanly
+        let scrim_h = cover_h * 0.36;
+        for step in 0..6 {
+            let t0 = step as f32 / 6.0;
+            let t1 = (step + 1) as f32 / 6.0;
+            let alpha = (t1 * t1 * 175.0) as u8;
+            let band = egui::Rect::from_min_max(
+                egui::pos2(cover_rect.left(), cover_rect.bottom() - scrim_h * (1.0 - t0)),
+                egui::pos2(cover_rect.right(), cover_rect.bottom() - scrim_h * (1.0 - t1)),
+            );
+            painter.rect_filled(
+                band,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(8, 10, 16, alpha),
+            );
+        }
+
+        // Hover play circle overlay
+        if hovered {
+            painter.rect_filled(
+                cover_rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 55),
+            );
+            let center = cover_rect.center();
+            painter.circle_filled(
+                center,
+                21.0,
+                Color32::from_rgba_unmultiplied(0, 180, 216, 225),
+            );
+            painter.text(
+                center + Vec2::new(1.5, 0.0),
+                egui::Align2::CENTER_CENTER,
+                "▶",
+                egui::FontId::proportional(16.0),
+                Color32::WHITE,
             );
         }
 
@@ -1470,9 +1564,9 @@ impl AniPlayerApp {
             card.time_label.clone()
         } else {
             match (card.date_label.is_empty(), card.time_label.is_empty()) {
-                (false, false) => format!("{} {}", card.date_label, card.time_label),
+                (false, false) => format!("{}  {}", card.date_label, card.time_label),
                 (false, true) => card.date_label.clone(),
-                (true, false) => format!("🕒 {}", card.time_label),
+                (true, false) => card.time_label.clone(),
                 (true, true) => String::new(),
             }
         };
@@ -1480,21 +1574,21 @@ impl AniPlayerApp {
             let pill_galley = painter.layout_no_wrap(
                 badge_text,
                 egui::FontId::proportional(11.0),
-                Color32::WHITE,
+                TEXT_PRIMARY,
             );
-            let pill_w = (pill_galley.size().x + 12.0).min(cover_rect.width() - 62.0);
+            let pill_w = (pill_galley.size().x + 14.0).min(cover_rect.width() - 62.0);
             let pill_rect = egui::Rect::from_min_size(
-                cover_rect.left_top() + Vec2::new(5.0, 5.0),
-                Vec2::new(pill_w, 20.0),
+                cover_rect.left_top() + Vec2::new(6.0, 6.0),
+                Vec2::new(pill_w, 21.0),
             );
             painter.rect_filled(
                 pill_rect,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 185),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(10, 14, 22, 195),
             );
             painter.galley(
                 egui::pos2(
-                    pill_rect.left() + 6.0,
+                    pill_rect.left() + 7.0,
                     pill_rect.center().y - pill_galley.size().y * 0.5,
                 ),
                 pill_galley,
@@ -1505,18 +1599,14 @@ impl AniPlayerApp {
         // Top-right favorite badge
         if card.is_favorite {
             let fav_rect = egui::Rect::from_min_size(
-                egui::pos2(cover_rect.right() - 52.0, cover_rect.top() + 5.0),
-                Vec2::new(47.0, 20.0),
+                egui::pos2(cover_rect.right() - 52.0, cover_rect.top() + 6.0),
+                Vec2::new(46.0, 21.0),
             );
-            painter.rect_filled(
-                fav_rect,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(180, 120, 0, 225),
-            );
+            painter.rect_filled(fav_rect, CornerRadius::same(6), GOLD_BG);
             painter.text(
                 fav_rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "⭐ 收藏",
+                "★ 收藏",
                 egui::FontId::proportional(11.0),
                 Color32::WHITE,
             );
@@ -1524,34 +1614,40 @@ impl AniPlayerApp {
 
         // Bottom-right episode badge
         if !card.episode.is_empty() {
-            let ep_w = (card.episode.chars().count() as f32 * 11.0 + 14.0).clamp(48.0, 96.0);
+            let ep_galley = painter.layout_no_wrap(
+                card.episode.clone(),
+                egui::FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+            let ep_w = (ep_galley.size().x + 14.0).clamp(46.0, 108.0);
             let ep_rect = egui::Rect::from_min_size(
-                egui::pos2(cover_rect.right() - ep_w - 5.0, cover_rect.bottom() - 25.0),
-                Vec2::new(ep_w, 20.0),
+                egui::pos2(cover_rect.right() - ep_w - 6.0, cover_rect.bottom() - 27.0),
+                Vec2::new(ep_w, 21.0),
             );
             painter.rect_filled(
                 ep_rect,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(0, 145, 185, 225),
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(0, 160, 200, 232),
             );
-            painter.text(
-                ep_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                &card.episode,
-                egui::FontId::proportional(11.5),
+            painter.galley(
+                egui::pos2(
+                    ep_rect.center().x - ep_galley.size().x * 0.5,
+                    ep_rect.center().y - ep_galley.size().y * 0.5,
+                ),
+                ep_galley,
                 Color32::WHITE,
             );
         }
 
         // Title below cover
         let title_rect = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 8.0, cover_rect.bottom() + 6.0),
-            egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0),
+            egui::pos2(rect.left() + 10.0, cover_rect.bottom() + 8.0),
+            egui::pos2(rect.right() - 10.0, rect.bottom() - 8.0),
         );
         let galley = ui.painter().layout(
             card.title.clone(),
-            egui::FontId::proportional(13.0),
-            Color32::from_gray(240),
+            egui::FontId::proportional(13.5),
+            if hovered { Color32::WHITE } else { TEXT_PRIMARY },
             title_rect.width(),
         );
         ui.painter()
@@ -1562,24 +1658,34 @@ impl AniPlayerApp {
     }
 
     fn draw_osd_bar(&mut self, ctx: &egui::Context, video_rect: egui::Rect, state: &PlaybackState) {
-        let bar_height = 76.0;
-        let bar_pos = egui::pos2(video_rect.left() + 12.0, video_rect.bottom() - bar_height - 10.0);
-        let bar_width = (video_rect.width() - 24.0).max(320.0);
+        let bar_height = 84.0;
+        let horizontal_pad = 18.0;
+        let bar_pos = egui::pos2(
+            video_rect.left() + horizontal_pad,
+            video_rect.bottom() - bar_height - 14.0,
+        );
+        let bar_width = (video_rect.width() - horizontal_pad * 2.0).max(360.0);
 
         egui::Area::new(egui::Id::new("osd_bar"))
             .fixed_pos(bar_pos)
             .show(ctx, |ui| {
                 Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(14, 16, 22, 220))
-                    .corner_radius(CornerRadius::same(10))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
-                    .inner_margin(Margin::symmetric(12, 8))
+                    .fill(BG_GLASS)
+                    .corner_radius(CornerRadius::same(14))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .shadow(Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 0,
+                        color: Color32::from_rgba_premultiplied(0, 0, 0, 150),
+                    })
+                    .inner_margin(Margin::symmetric(16, 10))
                     .show(ui, |ui| {
-                        ui.set_width(bar_width - 24.0);
+                        ui.set_width(bar_width - 32.0);
 
-                        // Row 1: Seekbar
+                        // Row 1: Custom sleek cinema seekbar with hover expansion & timestamp tooltip
                         let duration = state.duration.max(1.0);
-                        let mut seek_val = if self.dragging_seek {
+                        let display_pos = if self.dragging_seek {
                             self.seek_preview
                         } else {
                             state.position.clamp(0.0, duration)
@@ -1587,73 +1693,148 @@ impl AniPlayerApp {
 
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format_time(seek_val))
+                                RichText::new(format_time(display_pos))
                                     .monospace()
                                     .size(12.0)
-                                    .color(Color32::WHITE),
+                                    .color(TEXT_PRIMARY),
                             );
 
-                            let slider_w = (ui.available_width() - 58.0).max(80.0);
-                            ui.spacing_mut().slider_width = slider_w;
-                            let resp = ui.add(
-                                Slider::new(&mut seek_val, 0.0..=duration)
-                                    .show_value(false)
-                                    .trailing_fill(true),
-                            );
-                            if resp.dragged() {
-                                self.dragging_seek = true;
-                                self.seek_preview = seek_val;
+                            let bar_w = (ui.available_width() - 62.0).max(100.0);
+                            let (track_hit, track_resp) =
+                                ui.allocate_exact_size(Vec2::new(bar_w, 18.0), Sense::click_and_drag());
+                            let hovered = track_resp.hovered() || track_resp.dragged();
+                            if hovered {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if resp.drag_stopped() || (resp.clicked() && !self.dragging_seek) {
+
+                            let ptr_ratio = track_resp.interact_pointer_pos().or(track_resp.hover_pos()).map(|p| {
+                                ((p.x - track_hit.left()) / track_hit.width()).clamp(0.0, 1.0)
+                            });
+
+                            if track_resp.dragged() {
+                                if let Some(r) = ptr_ratio {
+                                    self.dragging_seek = true;
+                                    self.seek_preview = r as f64 * duration;
+                                }
+                            }
+                            if track_resp.drag_stopped() {
                                 self.dragging_seek = false;
-                                self.player.seek_absolute(seek_val);
+                                self.player.seek_absolute(self.seek_preview);
+                            } else if track_resp.clicked() {
+                                if let Some(r) = ptr_ratio {
+                                    self.player.seek_absolute(r as f64 * duration);
+                                }
+                            }
+
+                            let painter = ui.painter();
+                            let track_h = if hovered { 6.5 } else { 4.0 };
+                            let cy = track_hit.center().y;
+                            let track_rect = egui::Rect::from_min_max(
+                                egui::pos2(track_hit.left(), cy - track_h * 0.5),
+                                egui::pos2(track_hit.right(), cy + track_h * 0.5),
+                            );
+                            painter.rect_filled(
+                                track_rect,
+                                CornerRadius::same(4),
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                            );
+
+                            let progress = (display_pos / duration).clamp(0.0, 1.0) as f32;
+                            let filled_x = track_rect.left() + track_rect.width() * progress;
+                            let filled_rect = egui::Rect::from_min_max(
+                                track_rect.min,
+                                egui::pos2(filled_x, track_rect.max.y),
+                            );
+                            painter.rect_filled(filled_rect, CornerRadius::same(4), ACCENT);
+
+                            if hovered {
+                                painter.circle_filled(
+                                    egui::pos2(filled_x, cy),
+                                    7.0,
+                                    Color32::WHITE,
+                                );
+                                painter.circle_stroke(
+                                    egui::pos2(filled_x, cy),
+                                    7.0,
+                                    Stroke::new(2.0_f32, ACCENT_BRIGHT),
+                                );
+                                if let Some(r) = ptr_ratio {
+                                    let hover_sec = r as f64 * duration;
+                                    let tip_x = (track_rect.left() + track_rect.width() * r)
+                                        .clamp(track_rect.left() + 24.0, track_rect.right() - 24.0);
+                                    let tip_rect = egui::Rect::from_center_size(
+                                        egui::pos2(tip_x, cy - 22.0),
+                                        Vec2::new(54.0, 20.0),
+                                    );
+                                    painter.rect_filled(
+                                        tip_rect,
+                                        CornerRadius::same(5),
+                                        Color32::from_rgba_unmultiplied(12, 16, 24, 235),
+                                    );
+                                    painter.text(
+                                        tip_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        format_time(hover_sec),
+                                        egui::FontId::monospace(11.0),
+                                        Color32::WHITE,
+                                    );
+                                }
                             }
 
                             ui.label(
                                 RichText::new(format_time(state.duration))
                                     .monospace()
                                     .size(12.0)
-                                    .color(Color32::from_gray(180)),
+                                    .color(TEXT_SECONDARY),
                             );
                         });
 
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
 
                         // Row 2: Playback controls
                         ui.horizontal(|ui| {
-                            if ui
-                                .button(if state.paused { "▶ 播放" } else { "⏸ 暫停" })
-                                .clicked()
-                            {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+
+                            let play_btn = egui::Button::new(
+                                RichText::new(if state.paused { "▶" } else { "⏸" })
+                                    .size(14.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT)
+                            .corner_radius(CornerRadius::same(16))
+                            .min_size(Vec2::new(34.0, 28.0));
+                            if ui.add(play_btn).on_hover_text("播放 / 暫停 (Space)").clicked() {
                                 self.player.toggle_pause();
                             }
 
-                            if ui.button("⏮ 上一集").clicked() {
+                            if ui.button("⏮").on_hover_text("上一集").clicked() {
                                 self.step_episode(-1);
                             }
-                            if ui.button("⏭ 下一集").clicked() {
+                            if ui.button("⏭").on_hover_text("下一集").clicked() {
                                 self.step_episode(1);
                             }
-                            if ui.button("+85s OP").on_hover_text("跳過片頭/片尾 (K)").clicked() {
+                            if ui.button("+85s").on_hover_text("跳過片頭 / 片尾 (K)").clicked() {
                                 self.player.seek_relative(85.0);
                                 self.set_toast("跳過 85 秒");
                             }
 
-                            ui.separator();
+                            ui.add_space(4.0);
 
                             // Volume
                             if ui
                                 .button(if state.muted || state.volume <= 0.1 {
-                                    "🔇"
+                                    "靜音"
                                 } else {
-                                    "🔊"
+                                    "音量"
                                 })
+                                .on_hover_text("靜音切換 (M)")
                                 .clicked()
                             {
                                 self.player.set_muted(!state.muted);
                             }
                             let mut vol = state.volume;
-                            ui.spacing_mut().slider_width = 75.0;
+                            ui.spacing_mut().slider_width = 76.0;
                             if ui
                                 .add(Slider::new(&mut vol, 0.0..=150.0).show_value(false))
                                 .changed()
@@ -1663,8 +1844,11 @@ impl AniPlayerApp {
                             }
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+
                                 if ui
-                                    .button(if self.is_fullscreen { "🗗 退出全螢幕" } else { "⛶ 全螢幕" })
+                                    .button(if self.is_fullscreen { "退出全螢幕" } else { "全螢幕" })
+                                    .on_hover_text("全螢幕切換 (F / F11)")
                                     .clicked()
                                 {
                                     self.toggle_fullscreen(ctx);
@@ -1721,8 +1905,7 @@ impl AniPlayerApp {
                                 }
 
                                 // Stats HUD toggle (Ctrl+I)
-                                if ui
-                                    .selectable_label(self.show_stats_hud, "📊")
+                                if pill_tab(ui, self.show_stats_hud, "監控")
                                     .on_hover_text("即時幀率與解析度監控 (Ctrl+I)")
                                     .clicked()
                                 {
@@ -1731,13 +1914,12 @@ impl AniPlayerApp {
 
                                 // Enhancement (Anime4K / Target Res / Frame Interpolation) toggle
                                 let enh_label = format!(
-                                    "✨ {}/{}/{}",
+                                    "{} · {} · {}",
                                     self.config.upscale_mode.short_label(),
                                     self.config.target_resolution.short_label(),
                                     self.config.target_fps.short_label()
                                 );
-                                if ui
-                                    .selectable_label(self.show_enhance_popup, enh_label)
+                                if pill_tab(ui, self.show_enhance_popup, &enh_label)
                                     .on_hover_text("Anime4K 超解析度與補幀設定 (E)")
                                     .clicked()
                                 {
@@ -1745,21 +1927,18 @@ impl AniPlayerApp {
                                 }
 
                                 // Danmu settings toggle
-                                if ui
-                                    .selectable_label(self.show_danmu_popup, "彈幕設定")
-                                    .clicked()
-                                {
+                                if pill_tab(ui, self.show_danmu_popup, "彈幕設定").clicked() {
                                     self.show_danmu_popup = !self.show_danmu_popup;
                                 }
 
                                 // Danmu on/off
                                 let danmu_btn_text = if self.config.danmu_enabled {
-                                    format!("彈幕:開 ({})", self.danmu.len())
+                                    format!("彈幕 {}", self.danmu.len())
                                 } else {
-                                    "彈幕:關".to_string()
+                                    "彈幕 關".to_string()
                                 };
-                                if ui
-                                    .selectable_label(self.config.danmu_enabled, danmu_btn_text)
+                                if pill_tab(ui, self.config.danmu_enabled, &danmu_btn_text)
+                                    .on_hover_text("開啟 / 關閉彈幕 (D)")
                                     .clicked()
                                 {
                                     self.config.danmu_enabled = !self.config.danmu_enabled;
@@ -2084,6 +2263,25 @@ fn draw_notice_card(
                     });
                 });
         });
+}
+
+fn pill_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let text = RichText::new(label)
+        .size(12.5)
+        .color(if selected { Color32::WHITE } else { TEXT_SECONDARY });
+    let btn = egui::Button::new(if selected { text.strong() } else { text })
+        .fill(if selected {
+            Color32::from_rgba_unmultiplied(0, 180, 216, 56)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(if selected {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(56, 211, 240, 130))
+        } else {
+            Stroke::NONE
+        })
+        .corner_radius(CornerRadius::same(7));
+    ui.add(btn)
 }
 
 fn format_time(sec: f64) -> String {

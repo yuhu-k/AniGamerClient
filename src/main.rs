@@ -5,6 +5,7 @@ mod danmu;
 mod enhance;
 mod mpv_ffi;
 mod player;
+mod theme;
 mod ui;
 
 use anyhow::Result;
@@ -98,7 +99,7 @@ fn main() -> Result<()> {
         native_options,
         Box::new(move |cc| {
             load_system_cjk_font(&cc.egui_ctx);
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            theme::apply_cinema_theme(&cc.egui_ctx);
             Ok(Box::new(AniPlayerApp::new(rt, player, config, target)))
         }),
     )
