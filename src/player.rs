@@ -83,7 +83,7 @@ impl MpvPlayer {
         };
 
         player.set_option("vo", "libmpv")?;
-        player.set_option("hwdec", "auto-safe")?;
+        player.set_option("hwdec", "vaapi,auto-copy,no")?;
         player.set_option("keep-open", "yes")?;
         player.set_option("idle", "yes")?;
         player.set_option("cache", "yes")?;

@@ -317,7 +317,16 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         }
     };
 
-    let token_url = format!("{ANI_ORIGIN}/ajax/token.php?adID=0&sn={sn}&device={device_id}");
+    let hash = format!(
+        "{:012x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            & 0xffff_ffff_ffff
+    );
+    let token_url =
+        format!("{ANI_ORIGIN}/ajax/token.php?adID=0&sn={sn}&device={device_id}&hash={hash}");
     let token_http = client
         .get(&token_url)
         .header(REFERER, page_referer.clone())
@@ -328,6 +337,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         .context("取得播放 token 失敗")?;
     let token_status = token_http.status();
     let token_text = token_http.text().await.unwrap_or_default();
+    eprintln!("[ani-api] token.php (HTTP {token_status}): {token_text}");
     let token_resp: TokenResp = serde_json::from_str(&token_text).with_context(|| {
         let preview: String = token_text.trim().chars().take(120).collect();
         format!("解析 token 回應失敗（HTTP {token_status}，內容：{preview:?}）")
@@ -348,9 +358,9 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         });
     }
 
-    if !token_resp.vip && token_resp.time.unwrap_or(0) == 0 {
-        // Non-VIP accounts require watching the official ad on ani.gamer.com.tw.
-        // We strictly do not forge ad-completion requests.
+    // For ani.gamer.com.tw: `time == 1` means an ad is NOT required (already cleared / VIP);
+    // `time == 0` (or missing) when not VIP means an official ad must be watched first.
+    if !token_resp.vip && token_resp.time.unwrap_or(0) != 1 {
         return Ok(LoadedAnime {
             sn: Some(sn.to_string()),
             title,
@@ -358,16 +368,29 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             master_url: None,
             qualities: Vec::new(),
             danmu,
-            notice: Some(
-                "目前為非 VIP / 未登入狀態：動畫瘋要求先觀看官方廣告才能取得 m3u8 串流（本客戶端不繞過廣告）。請登入巴哈 VIP 帳號，或直接輸入 .m3u8 串流網址播放。"
-                    .to_string(),
-            ),
+            notice: Some(format!(
+                "目前為非 VIP / 尚未完成廣告驗證（token 回應：{token_text}）。本客戶端不繞過官方廣告；請登入巴哈 VIP 帳號，或直接輸入 .m3u8 串流網址播放。"
+            )),
         });
     }
 
-    // Official playback lock check before requesting m3u8
+    // Official unlock + playback lock check before requesting m3u8
+    let _ = client
+        .get(format!("{ANI_ORIGIN}/ajax/unlock.php?sn={sn}&ttl=0"))
+        .header(REFERER, page_referer.clone())
+        .header(ACCEPT, xhr_accept.clone())
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await;
     let _ = client
         .get(format!("{ANI_ORIGIN}/ajax/checklock.php?device={device_id}&sn={sn}"))
+        .header(REFERER, page_referer.clone())
+        .header(ACCEPT, xhr_accept.clone())
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await;
+    let _ = client
+        .get(format!("{ANI_ORIGIN}/ajax/videoStart.php?sn={sn}"))
         .header(REFERER, page_referer.clone())
         .header(ACCEPT, xhr_accept.clone())
         .header("X-Requested-With", "XMLHttpRequest")
@@ -385,6 +408,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         .context("取得 m3u8 串流位址失敗")?;
     let m3u8_status = m3u8_http.status();
     let m3u8_text = m3u8_http.text().await.unwrap_or_default();
+    eprintln!("[ani-api] m3u8.php (HTTP {m3u8_status}): {m3u8_text}");
 
     if m3u8_text.trim().is_empty() {
         return Ok(LoadedAnime {
@@ -395,7 +419,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             qualities: Vec::new(),
             danmu,
             notice: Some(format!(
-                "動畫瘋 m3u8 API 回傳空內容（HTTP {m3u8_status}）。這通常表示需要重新同步 Cookie、在瀏覽器確認年齡/地區限制，或目前帳號非 VIP 尚未完成廣告。"
+                "動畫瘋 m3u8 API 回傳空內容（HTTP {m3u8_status}；token={token_text}）。請確認帳號為 VIP 或重新點「Chrome 登入」同步最新 Cookie。"
             )),
         });
     }
