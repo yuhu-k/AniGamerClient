@@ -10,6 +10,7 @@ use url::Url;
 
 pub const ANI_ORIGIN: &str = "https://ani.gamer.com.tw";
 pub const ANI_REFERER: &str = "https://ani.gamer.com.tw/";
+pub const API_ORIGIN: &str = "https://api.gamer.com.tw";
 
 #[derive(Debug, Clone)]
 pub enum TargetInput {
@@ -71,11 +72,6 @@ struct TokenResp {
 struct TokenError {
     code: Option<i64>,
     message: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct M3u8Resp {
-    src: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,15 +159,19 @@ pub fn build_http_client(cookie: &str, user_agent: &str) -> Result<reqwest::Clie
         headers.insert(USER_AGENT, ua);
     }
 
-    // Seed reqwest's Cookie Jar instead of a static Cookie header so Set-Cookie responses
-    // from getdeviceid.php / token.php merge cleanly without duplicate Cookie headers.
+    // Seed reqwest's Cookie Jar for both ani.gamer.com.tw and api.gamer.com.tw
+    // so Set-Cookie responses merge cleanly without duplicate Cookie headers.
     let jar = Arc::new(Jar::default());
     if !cookie.trim().is_empty() {
         let ani_url = Url::parse(ANI_REFERER).unwrap();
+        let api_url = Url::parse(&format!("{API_ORIGIN}/")).unwrap();
         for part in cookie.split(';') {
             let trimmed = part.trim();
             if trimmed.contains('=') {
+                let with_domain = format!("{trimmed}; Domain=.gamer.com.tw; Path=/");
+                jar.add_cookie_str(&with_domain, &ani_url);
                 jar.add_cookie_str(trimmed, &ani_url);
+                jar.add_cookie_str(trimmed, &api_url);
             }
         }
     }
@@ -397,18 +397,20 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         .send()
         .await;
 
-    let m3u8_url = format!("{ANI_ORIGIN}/ajax/m3u8.php?sn={sn}&device={device_id}");
+    let video_src_url = format!(
+        "{API_ORIGIN}/anime/v1/video_src.php?videoSn={sn}&deviceid={device_id}&deviceTypeUseCases=1"
+    );
     let m3u8_http = client
-        .get(&m3u8_url)
+        .get(&video_src_url)
+        .header(ORIGIN, HeaderValue::from_static(ANI_ORIGIN))
         .header(REFERER, page_referer.clone())
         .header(ACCEPT, xhr_accept.clone())
-        .header("X-Requested-With", "XMLHttpRequest")
         .send()
         .await
-        .context("取得 m3u8 串流位址失敗")?;
+        .context("取得 video_src 串流位址失敗")?;
     let m3u8_status = m3u8_http.status();
     let m3u8_text = m3u8_http.text().await.unwrap_or_default();
-    eprintln!("[ani-api] m3u8.php (HTTP {m3u8_status}): {m3u8_text}");
+    eprintln!("[ani-api] video_src.php (HTTP {m3u8_status}): {m3u8_text}");
 
     if m3u8_text.trim().is_empty() {
         return Ok(LoadedAnime {
@@ -419,18 +421,44 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             qualities: Vec::new(),
             danmu,
             notice: Some(format!(
-                "動畫瘋 m3u8 API 回傳空內容（HTTP {m3u8_status}；token={token_text}）。請確認帳號為 VIP 或重新點「Chrome 登入」同步最新 Cookie。"
+                "動畫瘋 video_src API 回傳空內容（HTTP {m3u8_status}；token={token_text}）。請確認帳號為 VIP 或重新點「Chrome 登入」同步最新 Cookie。"
             )),
         });
     }
 
-    let m3u8_resp: M3u8Resp = serde_json::from_str(&m3u8_text).with_context(|| {
+    let m3u8_val: serde_json::Value = serde_json::from_str(&m3u8_text).with_context(|| {
         let preview: String = m3u8_text.trim().chars().take(160).collect();
-        format!("解析 m3u8 回應失敗（HTTP {m3u8_status}，內容：{preview:?}）")
+        format!("解析 video_src 回應失敗（HTTP {m3u8_status}，內容：{preview:?}）")
     })?;
 
-    let src = match m3u8_resp.src {
-        Some(s) if !s.trim().is_empty() => {
+    if let Some(err_obj) = m3u8_val.get("error") {
+        if !err_obj.is_null() {
+            let code = err_obj.get("code").and_then(|v| v.as_i64());
+            let msg = err_obj
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("未知錯誤");
+            return Ok(LoadedAnime {
+                sn: Some(sn.to_string()),
+                title,
+                episodes,
+                master_url: None,
+                qualities: Vec::new(),
+                danmu,
+                notice: Some(format!("動畫瘋回傳無法播放（code={code:?}）：{msg}")),
+            });
+        }
+    }
+
+    let extracted_src = m3u8_val
+        .get("data")
+        .and_then(|d| d.get("src"))
+        .and_then(|s| s.as_str())
+        .or_else(|| m3u8_val.get("src").and_then(|s| s.as_str()))
+        .map(|s| s.trim().to_string());
+
+    let src = match extracted_src {
+        Some(s) if !s.is_empty() => {
             if s.starts_with("//") {
                 format!("https:{s}")
             } else {
@@ -445,10 +473,9 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
                 master_url: None,
                 qualities: Vec::new(),
                 danmu,
-                notice: Some(
-                    "動畫瘋尚未核發 m3u8 串流位址（可能需要先在瀏覽器完成廣告、登入或年齡確認）。"
-                        .to_string(),
-                ),
+                notice: Some(format!(
+                    "動畫瘋尚未核發 m3u8 串流位址（回應：{m3u8_text}）。"
+                )),
             });
         }
     };
