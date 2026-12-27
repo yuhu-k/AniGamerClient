@@ -1,9 +1,11 @@
 use anyhow::{anyhow, Context, Result};
 use regex::Regex;
-use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use reqwest::cookie::Jar;
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ORIGIN, REFERER, USER_AGENT};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use url::Url;
 
 pub const ANI_ORIGIN: &str = "https://ani.gamer.com.tw";
@@ -160,15 +162,23 @@ pub fn build_http_client(cookie: &str, user_agent: &str) -> Result<reqwest::Clie
     if let Ok(ua) = HeaderValue::from_str(user_agent.trim()) {
         headers.insert(USER_AGENT, ua);
     }
+
+    // Seed reqwest's Cookie Jar instead of a static Cookie header so Set-Cookie responses
+    // from getdeviceid.php / token.php merge cleanly without duplicate Cookie headers.
+    let jar = Arc::new(Jar::default());
     if !cookie.trim().is_empty() {
-        if let Ok(cv) = HeaderValue::from_str(cookie.trim()) {
-            headers.insert(COOKIE, cv);
+        let ani_url = Url::parse(ANI_REFERER).unwrap();
+        for part in cookie.split(';') {
+            let trimmed = part.trim();
+            if trimmed.contains('=') {
+                jar.add_cookie_str(trimmed, &ani_url);
+            }
         }
     }
 
     reqwest::Client::builder()
         .default_headers(headers)
-        .cookie_store(true)
+        .cookie_provider(jar)
         .gzip(true)
         .build()
         .context("建立 HTTP 客戶端失敗")
@@ -260,9 +270,16 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         });
     }
 
-    // 2. Official device ID -> token check -> m3u8 resolution (no ad/VIP/CF bypass)
+    // 2. Official device ID -> token check -> checklock -> m3u8 resolution (no ad/VIP/CF bypass)
+    let page_referer = HeaderValue::from_str(&page_url)
+        .unwrap_or_else(|_| HeaderValue::from_static(ANI_REFERER));
+    let xhr_accept = HeaderValue::from_static("application/json, text/javascript, */*; q=0.01");
+
     let dev_resp = client
         .get(format!("{ANI_ORIGIN}/ajax/getdeviceid.php"))
+        .header(REFERER, page_referer.clone())
+        .header(ACCEPT, xhr_accept.clone())
+        .header("X-Requested-With", "XMLHttpRequest")
         .send()
         .await
         .context("取得 deviceid 失敗")?;
@@ -276,13 +293,15 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             qualities: Vec::new(),
             danmu,
             notice: Some(
-                "API 端點需要瀏覽器驗證 Cookie（cf_clearance）。請在右上角「設定 / Cookie」貼上瀏覽器 Cookie 後重試。"
+                "API 端點需要瀏覽器驗證 Cookie（cf_clearance）。請點右上角「Chrome 登入」刷新 Cookie 後重試。"
                     .to_string(),
             ),
         });
     }
 
-    let dev_json: DeviceIdResp = dev_resp.json().await.unwrap_or(DeviceIdResp { deviceid: None });
+    let dev_text = dev_resp.text().await.unwrap_or_default();
+    let dev_json: DeviceIdResp = serde_json::from_str(&dev_text)
+        .unwrap_or(DeviceIdResp { deviceid: None });
     let device_id = match dev_json.deviceid {
         Some(id) if !id.is_empty() => id,
         _ => {
@@ -293,20 +312,26 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
                 master_url: None,
                 qualities: Vec::new(),
                 danmu,
-                notice: Some("無法取得動畫瘋 deviceid，請確認網路連線或更新 Cookie。".to_string()),
+                notice: Some("無法取得動畫瘋 deviceid，請確認網路連線或重新用 Chrome 登入。".to_string()),
             });
         }
     };
 
     let token_url = format!("{ANI_ORIGIN}/ajax/token.php?adID=0&sn={sn}&device={device_id}");
-    let token_resp: TokenResp = client
+    let token_http = client
         .get(&token_url)
+        .header(REFERER, page_referer.clone())
+        .header(ACCEPT, xhr_accept.clone())
+        .header("X-Requested-With", "XMLHttpRequest")
         .send()
         .await
-        .context("取得播放 token 失敗")?
-        .json()
-        .await
-        .context("解析 token 回應失敗")?;
+        .context("取得播放 token 失敗")?;
+    let token_status = token_http.status();
+    let token_text = token_http.text().await.unwrap_or_default();
+    let token_resp: TokenResp = serde_json::from_str(&token_text).with_context(|| {
+        let preview: String = token_text.trim().chars().take(120).collect();
+        format!("解析 token 回應失敗（HTTP {token_status}，內容：{preview:?}）")
+    })?;
 
     if let Some(err) = token_resp.error {
         let msg = err
@@ -334,21 +359,51 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             qualities: Vec::new(),
             danmu,
             notice: Some(
-                "目前為非 VIP / 未登入狀態：動畫瘋要求先觀看官方廣告才能取得 m3u8 串流（本客戶端不繞過廣告）。請在「設定 / Cookie」填入已登入的巴哈 VIP 帳號 Cookie，或貼上直接串流網址 (.m3u8) 測試播放器與彈幕。"
+                "目前為非 VIP / 未登入狀態：動畫瘋要求先觀看官方廣告才能取得 m3u8 串流（本客戶端不繞過廣告）。請登入巴哈 VIP 帳號，或直接輸入 .m3u8 串流網址播放。"
                     .to_string(),
             ),
         });
     }
 
+    // Official playback lock check before requesting m3u8
+    let _ = client
+        .get(format!("{ANI_ORIGIN}/ajax/checklock.php?device={device_id}&sn={sn}"))
+        .header(REFERER, page_referer.clone())
+        .header(ACCEPT, xhr_accept.clone())
+        .header("X-Requested-With", "XMLHttpRequest")
+        .send()
+        .await;
+
     let m3u8_url = format!("{ANI_ORIGIN}/ajax/m3u8.php?sn={sn}&device={device_id}");
-    let m3u8_resp: M3u8Resp = client
+    let m3u8_http = client
         .get(&m3u8_url)
+        .header(REFERER, page_referer.clone())
+        .header(ACCEPT, xhr_accept.clone())
+        .header("X-Requested-With", "XMLHttpRequest")
         .send()
         .await
-        .context("取得 m3u8 串流位址失敗")?
-        .json()
-        .await
-        .context("解析 m3u8 回應失敗")?;
+        .context("取得 m3u8 串流位址失敗")?;
+    let m3u8_status = m3u8_http.status();
+    let m3u8_text = m3u8_http.text().await.unwrap_or_default();
+
+    if m3u8_text.trim().is_empty() {
+        return Ok(LoadedAnime {
+            sn: Some(sn.to_string()),
+            title,
+            episodes,
+            master_url: None,
+            qualities: Vec::new(),
+            danmu,
+            notice: Some(format!(
+                "動畫瘋 m3u8 API 回傳空內容（HTTP {m3u8_status}）。這通常表示需要重新同步 Cookie、在瀏覽器確認年齡/地區限制，或目前帳號非 VIP 尚未完成廣告。"
+            )),
+        });
+    }
+
+    let m3u8_resp: M3u8Resp = serde_json::from_str(&m3u8_text).with_context(|| {
+        let preview: String = m3u8_text.trim().chars().take(160).collect();
+        format!("解析 m3u8 回應失敗（HTTP {m3u8_status}，內容：{preview:?}）")
+    })?;
 
     let src = match m3u8_resp.src {
         Some(s) if !s.trim().is_empty() => {
