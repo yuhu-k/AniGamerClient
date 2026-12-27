@@ -1,42 +1,48 @@
-# 巴哈姆特動畫瘋 Desktop Client (`ani-gamer-client`)
+# 巴哈姆特動畫瘋 Native Rust Video Player (`ani-gamer-client`)
 
-以 **Python + GTK4 + Libadwaita + WebKitGTK 6.0** 打造的 Linux 桌面版巴哈姆特動畫瘋播放器，預設載入 `https://ani.gamer.com.tw/animeVideo.php?sn=53391`。
+完全以 **Rust (`egui` / `eframe` + `libmpv` OpenGL Render API + 自研高幀率彈幕引擎)** 打造的原生高效能動畫瘋桌面播放器，無需 WebView / Chromium，使用 **Podman** 容器化建置。
 
-## 功能特色
+## 架構與特色
 
-- **直接支援輸入 `sn` 或網址**：在頂部網址列輸入純數字（如 `53391`）或完整動畫瘋網址即可播放。
-- **集數切換**：自動偵測頁面的集數清單，支援工具列「上一集 / 下一集」與集數下拉選單。
-- **畫質切換**：播放後自動讀取播放器提供的畫質選項，可直接在工具列切換。
-- **彈幕支援**：完整相容動畫瘋原生彈幕，並提供工具列快速開關。
-- **純淨劇院模式**：一鍵隱藏多餘網頁區塊，讓播放器與彈幕滿版呈現（`Ctrl+T`）。
-- **巴哈姆特帳號與 Cookie 持久化**：
-  - 登入狀態自動儲存在 `~/.local/share/ani-gamer-client/cookies.sqlite`。
-  - 可直接在視窗內點「帳號 → 登入巴哈姆特帳號」登入。
-  - 或使用「帳號 → 匯入瀏覽器 Cookie...」貼上瀏覽器 `Cookie:` 字串或 Cookie-Editor JSON。
-- **遵循官方機制**：所有串流播放、廣告、VIP 權限與驗證皆透過標準瀏覽器引擎正常運作，不做任何繞過。
+- **原生 GPU 硬體加速播放器 (`src/player.rs`, `src/mpv_ffi.rs`)**：
+  - 動態載入系統 `libmpv.so.2`，透過 OpenGL FBO (`mpv_render_context_render`) 與 `glBlitFramebuffer` 直接渲染至視窗，啟用 `hwdec=auto-safe`。
+  - 僅在影片有新影格時才觸發畫面重繪，極低記憶體與 CPU 佔用。
+- **自研 Rust 60fps 彈幕引擎 (`src/danmu.rs`)**：
+  - 串接 `ani.gamer.com.tw/ajax/danmuGet.php`，支援滾動、頂部、底部三種模式。
+  - 二分搜尋時間窗 + 防重疊軌道配置 + 黑邊描邊渲染，可即時調整透明度、字體大小、速度與顯示區域。
+- **完整自訂播放器 OSD 與集數管理 (`src/ui.rs`, `src/api.rs`)**：
+  - 自動隱藏的懸浮控制列：進度條、跳過 OP/ED (`+85s`)、音量/靜音、播放速度 (`0.5x–2.0x`)、HLS 多畫質切換 (`1080p/720p/540p/360p`，保留當前播放秒數)、集數側邊欄與上一集/下一集。
+  - 支援輸入 `sn`（預設 `53391`）、動畫瘋網址、直接 `.m3u8` 串流網址或本機影片檔案。
+- **Cookie / Session 設定 (`src/config.rs`)**：
+  - 設定保存於 `~/.config/ani-gamer-client/config.toml`，支援直接貼上瀏覽器 `Cookie:` 字串或 Cookie-Editor JSON。
+  - 遵循官方驗證與播放流程，不繞過廣告、VIP 權限或 Cloudflare。
 
-## 執行方式
+## 使用 Podman 建置與執行
 
 ```bash
 cd /home/yuhu/.gemini/antigravity/scratch/ani-gamer-client
 
-# 直接啟動（預設開啟 sn=53391）
-./run.sh
+# 透過 Podman 編譯 release 執行檔（產出至 ./target/release/ani-gamer-client）
+./build.sh release
 
-# 指定其他 sn 編號或網址
+# 透過 Podman 執行單元測試
+./build.sh test
+
+# 啟動播放器（預設載入 sn=53391；若尚未編譯會自動呼叫 build.sh）
+./run.sh
 ./run.sh 53391
 ./run.sh "https://ani.gamer.com.tw/animeVideo.php?sn=53391"
-
-# 或以 Python 模組執行
-python3 -m ani_gamer_client 53391
 ```
 
 ## 快捷鍵
 
 | 快捷鍵 | 功能 |
 | --- | --- |
-| `F11` / `Esc` | 切換 / 退出全螢幕 |
-| `Ctrl+T` | 切換純淨劇院模式 |
-| `Ctrl+L` | 聚焦 `sn` / 網址輸入欄 |
-| `Ctrl+R` / `F5` | 重新整理 |
-| `Alt+Left` / `Alt+Right` | 上一頁 / 下一頁 |
+| `Space` / 左鍵點擊 | 播放 / 暫停 |
+| `←` / `→` | 快退 / 快進 5 秒 |
+| `↑` / `↓` | 音量 ±5% |
+| `K` | 跳過 OP / ED (`+85s`) |
+| `D` | 開啟 / 關閉彈幕 |
+| `S` | 切換集數側邊欄 |
+| `M` | 靜音切換 |
+| `F` / `F11` / 雙擊畫面 | 切換全螢幕 |

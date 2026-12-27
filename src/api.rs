@@ -1,0 +1,606 @@
+use anyhow::{anyhow, Context, Result};
+use regex::Regex;
+use reqwest::header::{HeaderMap, HeaderValue, COOKIE, ORIGIN, REFERER, USER_AGENT};
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::Path;
+use url::Url;
+
+pub const ANI_ORIGIN: &str = "https://ani.gamer.com.tw";
+pub const ANI_REFERER: &str = "https://ani.gamer.com.tw/";
+
+#[derive(Debug, Clone)]
+pub enum TargetInput {
+    AniSn(String),
+    DirectStream { url: String, title: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Episode {
+    pub sn: String,
+    pub label: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualityVariant {
+    pub label: String,
+    pub height: u32,
+    pub bandwidth: u64,
+    pub url: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct DanmuItem {
+    pub text: String,
+    pub color: [u8; 3],
+    pub size: u8,     // 0=small, 1=medium, 2=large
+    pub position: u8, // 0=scroll, 1=top, 2=bottom
+    pub time_sec: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedAnime {
+    pub sn: Option<String>,
+    pub title: String,
+    pub episodes: Vec<Episode>,
+    pub master_url: Option<String>,
+    pub qualities: Vec<QualityVariant>,
+    pub danmu: Vec<DanmuItem>,
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DeviceIdResp {
+    deviceid: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenResp {
+    #[serde(default)]
+    vip: bool,
+    #[serde(default)]
+    time: Option<i64>,
+    #[serde(default)]
+    error: Option<TokenError>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokenError {
+    code: Option<i64>,
+    message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct M3u8Resp {
+    src: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDanmu {
+    text: String,
+    color: String,
+    #[serde(default = "default_size")]
+    size: u8,
+    #[serde(default)]
+    position: u8,
+    time: f64,
+}
+
+fn default_size() -> u8 {
+    1
+}
+
+pub fn parse_target_input(raw: &str) -> Result<TargetInput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("請輸入 sn 編號、動畫瘋網址或影片路徑"));
+    }
+
+    // Plain numeric SN
+    if trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(TargetInput::AniSn(trimmed.to_string()));
+    }
+
+    // "sn=53391"
+    let sn_re = Regex::new(r"^(?:sn=)?(\d+)$").unwrap();
+    if let Some(cap) = sn_re.captures(trimmed) {
+        return Ok(TargetInput::AniSn(cap[1].to_string()));
+    }
+
+    // Local file path
+    if Path::new(trimmed).exists() {
+        let title = Path::new(trimmed)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| trimmed.to_string());
+        return Ok(TargetInput::DirectStream {
+            url: trimmed.to_string(),
+            title,
+        });
+    }
+
+    // URL
+    let url_str = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("https://{trimmed}")
+    };
+
+    let parsed = Url::parse(&url_str).context("無法解析網址格式")?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+
+    if host == "ani.gamer.com.tw" {
+        for (k, v) in parsed.query_pairs() {
+            if k == "sn" && v.chars().all(|c| c.is_ascii_digit()) && !v.is_empty() {
+                return Ok(TargetInput::AniSn(v.to_string()));
+            }
+        }
+        return Err(anyhow!("動畫瘋網址缺少有效的 sn 參數"));
+    }
+
+    // Direct media stream (e.g. .m3u8, .mp4, .mkv)
+    let title = parsed
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Direct Stream")
+        .to_string();
+
+    Ok(TargetInput::DirectStream {
+        url: parsed.to_string(),
+        title,
+    })
+}
+
+pub fn build_http_client(cookie: &str, user_agent: &str) -> Result<reqwest::Client> {
+    let mut headers = HeaderMap::new();
+    headers.insert(ORIGIN, HeaderValue::from_static(ANI_ORIGIN));
+    headers.insert(REFERER, HeaderValue::from_static(ANI_REFERER));
+    if let Ok(ua) = HeaderValue::from_str(user_agent.trim()) {
+        headers.insert(USER_AGENT, ua);
+    }
+    if !cookie.trim().is_empty() {
+        if let Ok(cv) = HeaderValue::from_str(cookie.trim()) {
+            headers.insert(COOKIE, cv);
+        }
+    }
+
+    reqwest::Client::builder()
+        .default_headers(headers)
+        .cookie_store(true)
+        .gzip(true)
+        .build()
+        .context("建立 HTTP 客戶端失敗")
+}
+
+pub async fn load_target(raw: &str, cookie: &str, user_agent: &str) -> Result<LoadedAnime> {
+    match parse_target_input(raw)? {
+        TargetInput::DirectStream { url, title } => {
+            let mut qualities = Vec::new();
+            if url.contains(".m3u8") && url.starts_with("http") {
+                if let Ok(client) = build_http_client(cookie, user_agent) {
+                    if let Ok(resp) = client.get(&url).send().await {
+                        if let Ok(body) = resp.text().await {
+                            qualities = parse_hls_variants(&body, &url);
+                        }
+                    }
+                }
+            }
+            Ok(LoadedAnime {
+                sn: None,
+                title,
+                episodes: Vec::new(),
+                master_url: Some(url),
+                qualities,
+                danmu: Vec::new(),
+                notice: None,
+            })
+        }
+        TargetInput::AniSn(sn) => load_ani_gamer_sn(&sn, cookie, user_agent).await,
+    }
+}
+
+async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<LoadedAnime> {
+    let client = build_http_client(cookie, user_agent)?;
+
+    // 1. Fetch page HTML (title & episode list) + Danmu concurrently
+    let page_url = format!("{ANI_ORIGIN}/animeVideo.php?sn={sn}");
+    let danmu_url = format!("{ANI_ORIGIN}/ajax/danmuGet.php");
+
+    let page_fut = client.get(&page_url).send();
+    let danmu_fut = client.post(&danmu_url).form(&[("sn", sn)]).send();
+
+    let (page_res, danmu_res) = tokio::join!(page_fut, danmu_fut);
+
+    let mut title = format!("動畫瘋 sn={sn}");
+    let mut episodes = Vec::new();
+    let mut notice: Option<String> = None;
+
+    match page_res {
+        Ok(resp) => {
+            let status = resp.status();
+            let html = resp.text().await.unwrap_or_default();
+            if status.as_u16() == 403 || html.contains("Just a moment...") || html.contains("cf-turnstile") {
+                notice = Some(
+                    "收到 Cloudflare 驗證保護。請於右上角「設定 / Cookie」貼上瀏覽器登入後的 Cookie（含 cf_clearance、BAHAID、BAHARUNE）與相同 User-Agent，或直接輸入 .m3u8 串流網址播放。"
+                        .to_string(),
+                );
+            } else {
+                if let Some(t) = parse_title_from_html(&html) {
+                    title = t;
+                }
+                episodes = parse_episodes_from_html(&html, sn);
+            }
+        }
+        Err(e) => {
+            notice = Some(format!("讀取動畫瘋頁面失敗：{e}"));
+        }
+    }
+
+    let mut danmu = Vec::new();
+    if let Ok(resp) = danmu_res {
+        if resp.status().is_success() {
+            if let Ok(text) = resp.text().await {
+                danmu = parse_danmu_json(&text);
+            }
+        }
+    }
+
+    // If blocked by Cloudflare already, return early with clear notice
+    if notice.is_some() {
+        return Ok(LoadedAnime {
+            sn: Some(sn.to_string()),
+            title,
+            episodes,
+            master_url: None,
+            qualities: Vec::new(),
+            danmu,
+            notice,
+        });
+    }
+
+    // 2. Official device ID -> token check -> m3u8 resolution (no ad/VIP/CF bypass)
+    let dev_resp = client
+        .get(format!("{ANI_ORIGIN}/ajax/getdeviceid.php"))
+        .send()
+        .await
+        .context("取得 deviceid 失敗")?;
+
+    if dev_resp.status().as_u16() == 403 {
+        return Ok(LoadedAnime {
+            sn: Some(sn.to_string()),
+            title,
+            episodes,
+            master_url: None,
+            qualities: Vec::new(),
+            danmu,
+            notice: Some(
+                "API 端點需要瀏覽器驗證 Cookie（cf_clearance）。請在右上角「設定 / Cookie」貼上瀏覽器 Cookie 後重試。"
+                    .to_string(),
+            ),
+        });
+    }
+
+    let dev_json: DeviceIdResp = dev_resp.json().await.unwrap_or(DeviceIdResp { deviceid: None });
+    let device_id = match dev_json.deviceid {
+        Some(id) if !id.is_empty() => id,
+        _ => {
+            return Ok(LoadedAnime {
+                sn: Some(sn.to_string()),
+                title,
+                episodes,
+                master_url: None,
+                qualities: Vec::new(),
+                danmu,
+                notice: Some("無法取得動畫瘋 deviceid，請確認網路連線或更新 Cookie。".to_string()),
+            });
+        }
+    };
+
+    let token_url = format!("{ANI_ORIGIN}/ajax/token.php?adID=0&sn={sn}&device={device_id}");
+    let token_resp: TokenResp = client
+        .get(&token_url)
+        .send()
+        .await
+        .context("取得播放 token 失敗")?
+        .json()
+        .await
+        .context("解析 token 回應失敗")?;
+
+    if let Some(err) = token_resp.error {
+        let msg = err
+            .message
+            .unwrap_or_else(|| format!("錯誤碼 {:?}", err.code));
+        return Ok(LoadedAnime {
+            sn: Some(sn.to_string()),
+            title,
+            episodes,
+            master_url: None,
+            qualities: Vec::new(),
+            danmu,
+            notice: Some(format!("動畫瘋回傳無法播放：{msg}")),
+        });
+    }
+
+    if !token_resp.vip && token_resp.time.unwrap_or(0) == 0 {
+        // Non-VIP accounts require watching the official ad on ani.gamer.com.tw.
+        // We strictly do not forge ad-completion requests.
+        return Ok(LoadedAnime {
+            sn: Some(sn.to_string()),
+            title,
+            episodes,
+            master_url: None,
+            qualities: Vec::new(),
+            danmu,
+            notice: Some(
+                "目前為非 VIP / 未登入狀態：動畫瘋要求先觀看官方廣告才能取得 m3u8 串流（本客戶端不繞過廣告）。請在「設定 / Cookie」填入已登入的巴哈 VIP 帳號 Cookie，或貼上直接串流網址 (.m3u8) 測試播放器與彈幕。"
+                    .to_string(),
+            ),
+        });
+    }
+
+    let m3u8_url = format!("{ANI_ORIGIN}/ajax/m3u8.php?sn={sn}&device={device_id}");
+    let m3u8_resp: M3u8Resp = client
+        .get(&m3u8_url)
+        .send()
+        .await
+        .context("取得 m3u8 串流位址失敗")?
+        .json()
+        .await
+        .context("解析 m3u8 回應失敗")?;
+
+    let src = match m3u8_resp.src {
+        Some(s) if !s.trim().is_empty() => {
+            if s.starts_with("//") {
+                format!("https:{s}")
+            } else {
+                s
+            }
+        }
+        _ => {
+            return Ok(LoadedAnime {
+                sn: Some(sn.to_string()),
+                title,
+                episodes,
+                master_url: None,
+                qualities: Vec::new(),
+                danmu,
+                notice: Some(
+                    "動畫瘋尚未核發 m3u8 串流位址（可能需要先在瀏覽器完成廣告、登入或年齡確認）。"
+                        .to_string(),
+                ),
+            });
+        }
+    };
+
+    // Fetch master m3u8 to discover quality variants (1080p, 720p, 540p, 360p)
+    let mut qualities = Vec::new();
+    if let Ok(resp) = client.get(&src).send().await {
+        if let Ok(body) = resp.text().await {
+            qualities = parse_hls_variants(&body, &src);
+        }
+    }
+
+    Ok(LoadedAnime {
+        sn: Some(sn.to_string()),
+        title,
+        episodes,
+        master_url: Some(src),
+        qualities,
+        danmu,
+        notice: None,
+    })
+}
+
+pub fn parse_title_from_html(html: &str) -> Option<String> {
+    let h1_re = Regex::new(r#"(?s)<div[^>]*class="[^"]*anime_name[^"]*"[^>]*>.*?<h1[^>]*>(.*?)</h1>"#).ok()?;
+    if let Some(cap) = h1_re.captures(html) {
+        let cleaned = strip_html_tags(&cap[1]).trim().to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    let title_re = Regex::new(r"(?s)<title>(.*?)</title>").ok()?;
+    if let Some(cap) = title_re.captures(html) {
+        let raw = strip_html_tags(&cap[1]);
+        let cleaned = raw
+            .split(" - 巴哈姆特動畫瘋")
+            .next()
+            .unwrap_or(&raw)
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    None
+}
+
+pub fn parse_episodes_from_html(html: &str, current_sn: &str) -> Vec<Episode> {
+    let mut episodes = Vec::new();
+    let mut seen = HashSet::new();
+
+    // Focus on <section class="season"> if present, otherwise scan whole document
+    let section_re = Regex::new(r#"(?s)<section[^>]*class="[^"]*season[^"]*"[^>]*>(.*?)</section>"#).unwrap();
+    let scope = section_re
+        .captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or(html);
+
+    let link_re = Regex::new(r#"(?s)<a[^>]*href="[^"]*sn=(\d+)[^"]*"[^>]*>(.*?)</a>"#).unwrap();
+    for cap in link_re.captures_iter(scope) {
+        let sn = cap[1].to_string();
+        if !seen.insert(sn.clone()) {
+            continue;
+        }
+        let label = strip_html_tags(&cap[2]).trim().to_string();
+        if label.is_empty() || label.len() > 24 {
+            continue;
+        }
+        episodes.push(Episode {
+            active: sn == current_sn,
+            sn,
+            label,
+        });
+    }
+    episodes
+}
+
+pub fn parse_danmu_json(json_str: &str) -> Vec<DanmuItem> {
+    let raw_list: Vec<RawDanmu> = match serde_json::from_str(json_str) {
+        Ok(list) => list,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut items: Vec<DanmuItem> = raw_list
+        .into_iter()
+        .filter(|d| !d.text.trim().is_empty())
+        .map(|d| DanmuItem {
+            text: d.text,
+            color: parse_hex_color(&d.color),
+            size: d.size,
+            position: d.position,
+            // ani.gamer.com.tw danmu time is in deciseconds (1/10 sec)
+            time_sec: d.time / 10.0,
+        })
+        .collect();
+
+    items.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    items
+}
+
+pub fn parse_hls_variants(master_m3u8: &str, base_url: &str) -> Vec<QualityVariant> {
+    let base = Url::parse(base_url).ok();
+    let res_re = Regex::new(r"RESOLUTION=(\d+)x(\d+)").unwrap();
+    let bw_re = Regex::new(r"BANDWIDTH=(\d+)").unwrap();
+
+    let mut variants = Vec::new();
+    let mut lines = master_m3u8.lines().peekable();
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("#EXT-X-STREAM-INF:") {
+            continue;
+        }
+        let height = res_re
+            .captures(trimmed)
+            .and_then(|c| c[2].parse::<u32>().ok())
+            .unwrap_or(0);
+        let bandwidth = bw_re
+            .captures(trimmed)
+            .and_then(|c| c[1].parse::<u64>().ok())
+            .unwrap_or(0);
+
+        // Next non-comment, non-empty line is the variant URI
+        while let Some(next_line) = lines.next() {
+            let uri = next_line.trim();
+            if uri.is_empty() || uri.starts_with('#') {
+                continue;
+            }
+            let resolved = if uri.starts_with("http://") || uri.starts_with("https://") {
+                uri.to_string()
+            } else if let Some(ref b) = base {
+                b.join(uri)
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|_| uri.to_string())
+            } else {
+                uri.to_string()
+            };
+
+            let label = if height > 0 {
+                format!("{height}p")
+            } else {
+                format!("{} kbps", bandwidth / 1000)
+            };
+
+            variants.push(QualityVariant {
+                label,
+                height,
+                bandwidth,
+                url: resolved,
+            });
+            break;
+        }
+    }
+
+    // Sort highest quality first, deduplicate by label
+    variants.sort_by(|a, b| b.height.cmp(&a.height).then_with(|| b.bandwidth.cmp(&a.bandwidth)));
+    let mut seen = HashSet::new();
+    variants.retain(|v| seen.insert(v.label.clone()));
+    variants
+}
+
+fn parse_hex_color(hex: &str) -> [u8; 3] {
+    let clean = hex.trim().trim_start_matches('#');
+    if clean.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&clean[0..2], 16),
+            u8::from_str_radix(&clean[2..4], 16),
+            u8::from_str_radix(&clean[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    }
+    [255, 255, 255]
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let re = Regex::new(r"<[^>]+>").unwrap();
+    re.replace_all(input, "")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_target_input() {
+        match parse_target_input("53391").unwrap() {
+            TargetInput::AniSn(sn) => assert_eq!(sn, "53391"),
+            _ => panic!("expected AniSn"),
+        }
+        match parse_target_input("https://ani.gamer.com.tw/animeVideo.php?sn=53391").unwrap() {
+            TargetInput::AniSn(sn) => assert_eq!(sn, "53391"),
+            _ => panic!("expected AniSn"),
+        }
+        match parse_target_input("https://cdn.example.com/live/master.m3u8").unwrap() {
+            TargetInput::DirectStream { url, .. } => {
+                assert_eq!(url, "https://cdn.example.com/live/master.m3u8")
+            }
+            _ => panic!("expected DirectStream"),
+        }
+    }
+
+    #[test]
+    fn test_parse_hls_variants() {
+        let m3u8 = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=1500000,RESOLUTION=1280x720
+720p/playlist.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3500000,RESOLUTION=1920x1080
+1080p/playlist.m3u8
+";
+        let vars = parse_hls_variants(m3u8, "https://cdn.example.com/video/master.m3u8");
+        assert_eq!(vars.len(), 2);
+        assert_eq!(vars[0].label, "1080p");
+        assert_eq!(vars[0].url, "https://cdn.example.com/video/1080p/playlist.m3u8");
+        assert_eq!(vars[1].label, "720p");
+    }
+
+    #[test]
+    fn test_parse_danmu_json() {
+        let json = r##"[{"text":"神作","color":"#FF6600","size":1,"position":0,"time":125}]"##;
+        let items = parse_danmu_json(json);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "神作");
+        assert_eq!(items[0].color, [255, 102, 0]);
+        assert!((items[0].time_sec - 12.5).abs() < 1e-6);
+    }
+}
