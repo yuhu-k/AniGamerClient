@@ -450,12 +450,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         }
     }
 
-    let extracted_src = m3u8_val
-        .get("data")
-        .and_then(|d| d.get("src"))
-        .and_then(|s| s.as_str())
-        .or_else(|| m3u8_val.get("src").and_then(|s| s.as_str()))
-        .map(|s| s.trim().to_string());
+    let extracted_src = extract_playlist_url(&m3u8_val);
 
     let src = match extracted_src {
         Some(s) if !s.is_empty() => {
@@ -497,6 +492,43 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         danmu,
         notice: None,
     })
+}
+
+pub fn extract_playlist_url(val: &serde_json::Value) -> Option<String> {
+    // 2026 api.gamer.com.tw/anime/v1/video_src.php format:
+    // { "data": { "srcUseCases": [{ "deviceType": 1, "src": { "playlist": "https://...m3u8" } }] } }
+    if let Some(cases) = val
+        .get("data")
+        .and_then(|d| d.get("srcUseCases"))
+        .and_then(|c| c.as_array())
+    {
+        for case in cases {
+            if let Some(playlist) = case
+                .get("src")
+                .and_then(|s| s.get("playlist"))
+                .and_then(|p| p.as_str())
+            {
+                let trimmed = playlist.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+            if let Some(src_str) = case.get("src").and_then(|s| s.as_str()) {
+                let trimmed = src_str.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+
+    // Fallback formats: data.src.playlist, data.src, or top-level src
+    val.get("data")
+        .and_then(|d| d.get("src"))
+        .and_then(|s| s.get("playlist").and_then(|p| p.as_str()).or_else(|| s.as_str()))
+        .or_else(|| val.get("src").and_then(|s| s.as_str()))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 pub fn parse_title_from_html(html: &str) -> Option<String> {
@@ -708,5 +740,15 @@ mod tests {
         assert_eq!(items[0].text, "神作");
         assert_eq!(items[0].color, [255, 102, 0]);
         assert!((items[0].time_sec - 12.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_extract_playlist_url_from_video_src() {
+        let raw = r#"{"data":{"deviceid":"dev1","srcUseCases":[{"deviceType":1,"src":{"playlist":"https://bahamut.akamaized.net/abc/playlist_advance.m3u8?hdnts=1"}}]}}"#;
+        let val: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            extract_playlist_url(&val).as_deref(),
+            Some("https://bahamut.akamaized.net/abc/playlist_advance.m3u8?hdnts=1")
+        );
     }
 }
