@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod config;
 mod danmu;
+mod enhance;
 mod mpv_ffi;
 mod player;
 mod ui;

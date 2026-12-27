@@ -1,3 +1,4 @@
+use crate::enhance::{InterpMode, UpscaleMode};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -19,6 +20,9 @@ pub struct AppConfig {
     pub danmu_speed: f32,
     pub danmu_area_ratio: f32,
     pub preferred_quality: String,
+    pub upscale_mode: UpscaleMode,
+    pub interp_mode: InterpMode,
+    pub deband: bool,
 }
 
 impl Default for AppConfig {
@@ -33,6 +37,9 @@ impl Default for AppConfig {
             danmu_speed: 1.0,
             danmu_area_ratio: 0.78,
             preferred_quality: "1080p".to_string(),
+            upscale_mode: UpscaleMode::HighQuality,
+            interp_mode: InterpMode::Off,
+            deband: true,
         }
     }
 }

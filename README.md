@@ -10,6 +10,9 @@
 - **原生 GPU 硬體加速播放器 (`src/player.rs`, `src/mpv_ffi.rs`)**：
   - 動態載入系統 `libmpv.so.2`，透過 OpenGL FBO (`mpv_render_context_render`) 與 `glBlitFramebuffer` 直接渲染至視窗，啟用 `hwdec=auto-safe`。
   - 僅在影片有新影格時才觸發畫面重繪，極低記憶體與 CPU 佔用。
+- **Anime4K 超解析度與補幀引擎 (`src/enhance.rs`, `src/player.rs`)**：
+  - 內建高品質 GPU 縮放（EWA Lanczos）、去色帶（Deband）、純 GLSL 動漫銳化（CAS），並支援**一鍵下載並即時載入官方 Anime4K v4.0.1**（Mode A / A+A / B / C）。
+  - 支援 **GPU 流暢補幀（Oversample）**、**GPU 柔滑補幀（Sphinx）** 與 **動態補償 60fps（`minterpolate`）**，播放中按 `E` 或點右下角 `✨` 即可即時切換。
 - **自研 Rust 60fps 彈幕引擎 (`src/danmu.rs`)**：
   - 串接 `ani.gamer.com.tw/ajax/danmuGet.php`，支援滾動、頂部、底部三種模式。
   - 二分搜尋時間窗 + 防重疊軌道配置 + 黑邊描邊渲染，可即時調整透明度、字體大小、速度與顯示區域。
@@ -48,6 +51,7 @@ cd /home/yuhu/.gemini/antigravity/scratch/ani-gamer-client
 | `↑` / `↓` | 音量 ±5% |
 | `K` | 跳過 OP / ED (`+85s`) |
 | `D` | 開啟 / 關閉彈幕 |
+| `E` | 開啟 / 關閉 Anime4K 畫質增強與補幀選單 |
 | `S` | 切換集數側邊欄 |
 | `M` | 靜音切換 |
 | `F` / `F11` / 雙擊畫面 | 切換全螢幕 |

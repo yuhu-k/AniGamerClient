@@ -7,6 +7,9 @@ use crate::api::{
 use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, ChromeLoginResult};
 use crate::config::AppConfig;
 use crate::danmu::DanmuEngine;
+use crate::enhance::{
+    download_anime4k_shaders, is_anime4k_installed, InterpMode, UpscaleMode,
+};
 use crate::player::{MpvPlayer, PlaybackState};
 use egui::{
     Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
@@ -45,6 +48,7 @@ enum AsyncEvent {
         height: usize,
         rgba: Vec<u8>,
     },
+    Anime4kDownloaded(Result<usize, String>),
 }
 
 pub struct AniPlayerApp {
@@ -88,6 +92,9 @@ pub struct AniPlayerApp {
     show_sidebar: bool,
     show_settings: bool,
     show_danmu_popup: bool,
+    show_enhance_popup: bool,
+    anime4k_downloading: bool,
+    pending_upscale_after_dl: Option<UpscaleMode>,
     is_fullscreen: bool,
     cursor_hidden: bool,
     last_mouse_move: Instant,
@@ -155,6 +162,9 @@ impl AniPlayerApp {
             show_sidebar: false,
             show_settings: false,
             show_danmu_popup: false,
+            show_enhance_popup: false,
+            anime4k_downloading: false,
+            pending_upscale_after_dl: None,
             is_fullscreen: false,
             cursor_hidden: false,
             last_mouse_move: Instant::now(),
@@ -170,7 +180,71 @@ impl AniPlayerApp {
         } else {
             app.trigger_load_home();
         }
+        app.apply_enhancement_silent();
         app
+    }
+
+    fn apply_enhancement_silent(&mut self) {
+        // If user saved an Anime4K mode but shaders were removed, fall back gracefully
+        if self.config.upscale_mode.needs_anime4k() && !is_anime4k_installed() {
+            let _ = self.player.apply_enhancement(
+                UpscaleMode::HighQuality,
+                self.config.interp_mode,
+                self.config.deband,
+            );
+            return;
+        }
+        let _ = self.player.apply_enhancement(
+            self.config.upscale_mode,
+            self.config.interp_mode,
+            self.config.deband,
+        );
+    }
+
+    fn select_upscale_mode(&mut self, mode: UpscaleMode) {
+        if mode.needs_anime4k() && !is_anime4k_installed() {
+            self.pending_upscale_after_dl = Some(mode);
+            self.start_anime4k_download();
+            return;
+        }
+        self.config.upscale_mode = mode;
+        let _ = self.config.save();
+        match self.player.apply_enhancement(
+            self.config.upscale_mode,
+            self.config.interp_mode,
+            self.config.deband,
+        ) {
+            Ok(()) => self.set_toast(format!("畫質增強：{}", mode.label())),
+            Err(e) => self.set_toast(format!("套用增強失敗：{e}")),
+        }
+    }
+
+    fn select_interp_mode(&mut self, mode: InterpMode) {
+        self.config.interp_mode = mode;
+        let _ = self.config.save();
+        match self.player.apply_enhancement(
+            self.config.upscale_mode,
+            self.config.interp_mode,
+            self.config.deband,
+        ) {
+            Ok(()) => self.set_toast(format!("補幀模式：{}", mode.label())),
+            Err(e) => self.set_toast(format!("套用補幀失敗：{e}")),
+        }
+    }
+
+    fn start_anime4k_download(&mut self) {
+        if self.anime4k_downloading {
+            return;
+        }
+        self.anime4k_downloading = true;
+        self.set_toast("正在下載官方 Anime4K v4.0.1 GLSL 著色器...");
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let res = download_anime4k_shaders()
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AsyncEvent::Anime4kDownloaded(res));
+        });
     }
 
     fn trigger_load_home(&mut self) {
@@ -431,6 +505,19 @@ impl AniPlayerApp {
                     let tex = ctx.load_texture(url.clone(), img, TextureOptions::LINEAR);
                     self.cover_textures.insert(url, tex);
                 }
+                AsyncEvent::Anime4kDownloaded(Ok(count)) => {
+                    self.anime4k_downloading = false;
+                    if let Some(pending) = self.pending_upscale_after_dl.take() {
+                        self.select_upscale_mode(pending);
+                    } else {
+                        self.set_toast(format!("✅ Anime4K v4.0.1 安裝完成（下載 {count} 個著色器）"));
+                    }
+                }
+                AsyncEvent::Anime4kDownloaded(Err(err)) => {
+                    self.anime4k_downloading = false;
+                    self.pending_upscale_after_dl = None;
+                    self.set_toast(format!("❌ Anime4K 下載失敗：{err}"));
+                }
             }
         }
     }
@@ -525,6 +612,9 @@ impl AniPlayerApp {
             if i.key_pressed(Key::S) {
                 self.show_sidebar = !self.show_sidebar;
             }
+            if i.key_pressed(Key::E) {
+                self.show_enhance_popup = !self.show_enhance_popup;
+            }
             if i.key_pressed(Key::M) {
                 self.player.set_muted(!state.muted);
                 self.set_toast(if !state.muted { "靜音" } else { "取消靜音" });
@@ -579,6 +669,7 @@ impl eframe::App for AniPlayerApp {
             || self.last_mouse_move.elapsed() < Duration::from_secs(3)
             || state.paused
             || self.show_danmu_popup
+            || self.show_enhance_popup
             || self.show_settings
             || self.dragging_seek;
 
@@ -1466,6 +1557,20 @@ impl AniPlayerApp {
                                     self.switch_quality(lbl, url);
                                 }
 
+                                // Enhancement (Anime4K / Frame Interpolation) toggle
+                                let enh_label = format!(
+                                    "✨ {}/{}",
+                                    self.config.upscale_mode.short_label(),
+                                    self.config.interp_mode.short_label()
+                                );
+                                if ui
+                                    .selectable_label(self.show_enhance_popup, enh_label)
+                                    .on_hover_text("Anime4K 超解析度與補幀設定 (E)")
+                                    .clicked()
+                                {
+                                    self.show_enhance_popup = !self.show_enhance_popup;
+                                }
+
                                 // Danmu settings toggle
                                 if ui
                                     .selectable_label(self.show_danmu_popup, "彈幕設定")
@@ -1528,6 +1633,113 @@ impl AniPlayerApp {
                         let _ = self.config.save();
                     }
                 });
+        }
+
+        // Floating Enhancement (Anime4K + Frame Interpolation) popover
+        if self.show_enhance_popup {
+            let mut open = self.show_enhance_popup;
+            let mut picked_upscale: Option<UpscaleMode> = None;
+            let mut picked_interp: Option<InterpMode> = None;
+            let mut trigger_dl = false;
+            let mut deband_changed = false;
+            let a4k_ready = is_anime4k_installed();
+
+            egui::Window::new("✨ 畫質增強 (Anime4K) 與補幀")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -96.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(320.0);
+
+                    ui.label(
+                        RichText::new("超解析度 / GPU 著色器 (即時套用)")
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                    ui.add_space(4.0);
+                    for &mode in UpscaleMode::ALL {
+                        let suffix = if mode.needs_anime4k() && !a4k_ready {
+                            " [點選自動下載]"
+                        } else {
+                            ""
+                        };
+                        let label = format!("{}{suffix}", mode.label());
+                        if ui
+                            .selectable_label(self.config.upscale_mode == mode, label)
+                            .clicked()
+                        {
+                            picked_upscale = Some(mode);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if a4k_ready {
+                            ui.label(
+                                RichText::new("✅ 官方 Anime4K v4.0.1 已安裝")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(110, 231, 183)),
+                            );
+                        } else if self.anime4k_downloading {
+                            ui.label(
+                                RichText::new("⏳ 正在下載 Anime4K v4.0.1...")
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(255, 196, 61)),
+                            );
+                        } else if ui.button("⬇ 一鍵下載官方 Anime4K v4.0.1 (~300KB)").clicked()
+                        {
+                            trigger_dl = true;
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new("補幀 / 提高幀率 (Frame Interpolation)")
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                    ui.add_space(4.0);
+                    for &mode in InterpMode::ALL {
+                        if ui
+                            .selectable_label(self.config.interp_mode == mode, mode.label())
+                            .clicked()
+                        {
+                            picked_interp = Some(mode);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    if ui
+                        .checkbox(&mut self.config.deband, "啟用去色帶 (Deband，消除暗部漸層斷層)")
+                        .changed()
+                    {
+                        deband_changed = true;
+                    }
+                });
+
+            if !open {
+                self.show_enhance_popup = false;
+            }
+            if trigger_dl {
+                self.start_anime4k_download();
+            }
+            if let Some(m) = picked_upscale {
+                self.select_upscale_mode(m);
+            }
+            if let Some(m) = picked_interp {
+                self.select_interp_mode(m);
+            }
+            if deband_changed {
+                let _ = self.config.save();
+                self.apply_enhancement_silent();
+            }
         }
     }
 

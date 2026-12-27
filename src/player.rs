@@ -1,6 +1,7 @@
 //! Safe Rust wrapper around `libmpv` + OpenGL FBO rendering into `egui_glow`.
 
 use crate::api::{ANI_ORIGIN, ANI_REFERER};
+use crate::enhance::{resolve_shader_paths, InterpMode, UpscaleMode};
 use crate::mpv_ffi::{
     gl_get_proc_address, mpv_handle, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context,
     mpv_render_param, MpvLib, MPV_EVENT_NONE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
@@ -225,6 +226,78 @@ impl MpvPlayer {
                 (&mut v as *mut c_double).cast(),
             );
         }
+    }
+
+    /// Apply GPU upscaling (Anime4K / CAS / EWA Lanczos), debanding, and frame interpolation live.
+    pub fn apply_enhancement(
+        &self,
+        upscale: UpscaleMode,
+        interp: InterpMode,
+        deband: bool,
+    ) -> Result<()> {
+        // 1. Deband
+        let _ = self.set_property_string("deband", if deband { "yes" } else { "no" });
+
+        // 2. Upscaling & GLSL shaders
+        match upscale {
+            UpscaleMode::Off => {
+                let _ = self.set_property_string("scale", "bilinear");
+                let _ = self.set_property_string("cscale", "bilinear");
+                let _ = self.set_property_string("dscale", "bilinear");
+                let _ = self.set_property_string("glsl-shaders", "");
+            }
+            UpscaleMode::HighQuality => {
+                let _ = self.set_property_string("scale", "ewa_lanczossharp");
+                let _ = self.set_property_string("cscale", "ewa_lanczossharp");
+                let _ = self.set_property_string("dscale", "mitchell");
+                let _ = self.set_property_string("glsl-shaders", "");
+            }
+            _ => {
+                let _ = self.set_property_string("scale", "ewa_lanczossharp");
+                let _ = self.set_property_string("cscale", "ewa_lanczossharp");
+                let _ = self.set_property_string("dscale", "mitchell");
+                let paths = resolve_shader_paths(upscale)?;
+                let joined = paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(":");
+                self.set_property_string("glsl-shaders", &joined)?;
+            }
+        }
+
+        // 3. Frame interpolation / FPS boost
+        match interp {
+            InterpMode::Off => {
+                let _ = self.set_property_string("vf", "");
+                let _ = self.set_property_string("interpolation", "no");
+                let _ = self.set_property_string("video-sync", "audio");
+            }
+            InterpMode::SmoothGpu => {
+                let _ = self.set_property_string("vf", "");
+                let _ = self.set_property_string("video-sync", "display-resample");
+                let _ = self.set_property_string("interpolation", "yes");
+                let _ = self.set_property_string("tscale", "oversample");
+            }
+            InterpMode::UltraSmoothGpu => {
+                let _ = self.set_property_string("vf", "");
+                let _ = self.set_property_string("video-sync", "display-resample");
+                let _ = self.set_property_string("interpolation", "yes");
+                let _ = self.set_property_string("tscale", "sphinx");
+                let _ = self.set_property_string("tscale-blur", "0.6991556596428412");
+                let _ = self.set_property_string("tscale-radius", "1.05");
+            }
+            InterpMode::Motion60Cpu => {
+                let _ = self.set_property_string("interpolation", "no");
+                let _ = self.set_property_string("video-sync", "audio");
+                let _ = self.set_property_string(
+                    "vf",
+                    "lavfi=[minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1]",
+                );
+            }
+        }
+
+        Ok(())
     }
 
     /// Drain pending libmpv events so the internal event queue never overflows.
