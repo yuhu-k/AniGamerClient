@@ -1,7 +1,7 @@
 //! Safe Rust wrapper around `libmpv` + OpenGL FBO rendering into `egui_glow`.
 
 use crate::api::{ANI_ORIGIN, ANI_REFERER};
-use crate::enhance::{resolve_shader_paths, InterpMode, UpscaleMode};
+use crate::enhance::{resolve_shader_paths, InterpMode, TargetFps, TargetResolution, UpscaleMode};
 use crate::mpv_ffi::{
     gl_get_proc_address, mpv_handle, mpv_opengl_fbo, mpv_opengl_init_params, mpv_render_context,
     mpv_render_param, MpvLib, MPV_EVENT_NONE, MPV_FORMAT_DOUBLE, MPV_FORMAT_FLAG,
@@ -23,6 +23,18 @@ pub struct PlaybackState {
     pub volume: f64,
     pub speed: f64,
     pub muted: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PlaybackStats {
+    pub source_w: i32,
+    pub source_h: i32,
+    pub fbo_w: i32,
+    pub fbo_h: i32,
+    pub container_fps: f64,
+    pub vf_fps: f64,
+    pub frame_drops: i64,
+    pub decoder_drops: i64,
 }
 
 struct RepaintTrigger {
@@ -50,6 +62,7 @@ struct RenderState {
     render_ctx: Option<*mut mpv_render_context>,
     trigger: Option<Box<RepaintTrigger>>,
     fbo: Option<GlFbo>,
+    target_resolution: TargetResolution,
 }
 
 // Safety: RenderState is always accessed behind a Mutex inside the GL thread / PaintCallback.
@@ -80,6 +93,7 @@ impl MpvPlayer {
                 render_ctx: None,
                 trigger: None,
                 fbo: None,
+                target_resolution: TargetResolution::Native,
             })),
         };
 
@@ -228,13 +242,20 @@ impl MpvPlayer {
         }
     }
 
-    /// Apply GPU upscaling (Anime4K / CAS / EWA Lanczos), debanding, and frame interpolation live.
+    /// Apply GPU upscaling (Anime4K / CAS / EWA Lanczos), target resolution, debanding, and frame interpolation live.
     pub fn apply_enhancement(
         &self,
         upscale: UpscaleMode,
+        target_res: TargetResolution,
         interp: InterpMode,
+        target_fps: TargetFps,
         deband: bool,
     ) -> Result<()> {
+        // 0. Update FBO target resolution for supersampling (1080p / 2K / 4K)
+        if let Ok(mut state) = self.render.lock() {
+            state.target_resolution = target_res;
+        }
+
         // 1. Deband
         let _ = self.set_property_string("deband", if deband { "yes" } else { "no" });
 
@@ -266,38 +287,83 @@ impl MpvPlayer {
             }
         }
 
-        // 3. Frame interpolation / FPS boost
-        match interp {
+        // 3. Frame interpolation / target FPS (60 / 90 / 120fps)
+        let effective_interp = if target_fps == TargetFps::Native && interp == InterpMode::Off {
+            InterpMode::Off
+        } else if target_fps != TargetFps::Native && interp == InterpMode::Off {
+            InterpMode::SmoothGpu
+        } else {
+            interp
+        };
+
+        let fps_num = target_fps.numeric().unwrap_or(60);
+
+        match effective_interp {
             InterpMode::Off => {
                 let _ = self.set_property_string("vf", "");
                 let _ = self.set_property_string("interpolation", "no");
                 let _ = self.set_property_string("video-sync", "audio");
+                let _ = self.set_property_string("override-display-fps", "0");
             }
             InterpMode::SmoothGpu => {
                 let _ = self.set_property_string("vf", "");
                 let _ = self.set_property_string("video-sync", "display-resample");
+                let _ = self.set_property_string("override-display-fps", &fps_num.to_string());
                 let _ = self.set_property_string("interpolation", "yes");
                 let _ = self.set_property_string("tscale", "oversample");
             }
             InterpMode::UltraSmoothGpu => {
                 let _ = self.set_property_string("vf", "");
                 let _ = self.set_property_string("video-sync", "display-resample");
+                let _ = self.set_property_string("override-display-fps", &fps_num.to_string());
                 let _ = self.set_property_string("interpolation", "yes");
                 let _ = self.set_property_string("tscale", "sphinx");
                 let _ = self.set_property_string("tscale-blur", "0.6991556596428412");
                 let _ = self.set_property_string("tscale-radius", "1.05");
             }
-            InterpMode::Motion60Cpu => {
+            InterpMode::BlendFilter => {
                 let _ = self.set_property_string("interpolation", "no");
                 let _ = self.set_property_string("video-sync", "audio");
+                let _ = self.set_property_string("override-display-fps", "0");
                 let _ = self.set_property_string(
                     "vf",
-                    "lavfi=[minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1]",
+                    &format!("lavfi=[minterpolate=fps={fps_num}:mi_mode=blend]"),
                 );
             }
         }
 
         Ok(())
+    }
+
+    pub fn stats(&self) -> PlaybackStats {
+        let (fbo_w, fbo_h) = self
+            .render
+            .lock()
+            .ok()
+            .and_then(|s| s.fbo.as_ref().map(|f| (f.width, f.height)))
+            .unwrap_or((0, 0));
+
+        unsafe {
+            PlaybackStats {
+                source_w: self.lib.get_double(self.handle, "video-params/w").unwrap_or(0.0) as i32,
+                source_h: self.lib.get_double(self.handle, "video-params/h").unwrap_or(0.0) as i32,
+                fbo_w,
+                fbo_h,
+                container_fps: self.lib.get_double(self.handle, "container-fps").unwrap_or(0.0),
+                vf_fps: self
+                    .lib
+                    .get_double(self.handle, "estimated-vf-fps")
+                    .unwrap_or(0.0),
+                frame_drops: self
+                    .lib
+                    .get_double(self.handle, "frame-drop-count")
+                    .unwrap_or(0.0) as i64,
+                decoder_drops: self
+                    .lib
+                    .get_double(self.handle, "decoder-frame-drop-count")
+                    .unwrap_or(0.0) as i64,
+            }
+        }
     }
 
     /// Drain pending libmpv events so the internal event queue never overflows.
@@ -351,7 +417,7 @@ impl MpvPlayer {
         info: egui::PaintCallbackInfo,
     ) {
         let vp = info.viewport_in_pixels();
-        if vp.width_px <= 0 || vp.height_px <= 0 || vp.width_px > 8192 || vp.height_px > 8192 {
+        if vp.width_px < 16 || vp.height_px < 16 || vp.width_px > 8192 || vp.height_px > 8192 {
             return;
         }
 
@@ -405,9 +471,12 @@ impl MpvPlayer {
             state.trigger = Some(trigger);
         }
 
-        // 2. Ensure offscreen FBO matches viewport size
+        // 2. Ensure offscreen FBO matches target supersampling resolution (Native / 1080p / 2K / 4K)
+        let (fbo_w, fbo_h) = state
+            .target_resolution
+            .compute_fbo_size(vp.width_px, vp.height_px);
         let need_resize = match &state.fbo {
-            Some(f) => f.width != vp.width_px || f.height != vp.height_px,
+            Some(f) => f.width != fbo_w || f.height != fbo_h,
             None => true,
         };
 
@@ -423,8 +492,8 @@ impl MpvPlayer {
                         glow::TEXTURE_2D,
                         0,
                         glow::RGBA8 as i32,
-                        vp.width_px,
-                        vp.height_px,
+                        fbo_w,
+                        fbo_h,
                         0,
                         glow::RGBA,
                         glow::UNSIGNED_BYTE,
@@ -456,8 +525,8 @@ impl MpvPlayer {
                         state.fbo = Some(GlFbo {
                             fbo,
                             tex,
-                            width: vp.width_px,
-                            height: vp.height_px,
+                            width: fbo_w,
+                            height: fbo_h,
                         });
                     } else {
                         gl.delete_framebuffer(fbo);

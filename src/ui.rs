@@ -8,14 +8,15 @@ use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, Chrom
 use crate::config::AppConfig;
 use crate::danmu::DanmuEngine;
 use crate::enhance::{
-    download_anime4k_shaders, is_anime4k_installed, InterpMode, UpscaleMode,
+    download_anime4k_shaders, is_anime4k_installed, InterpMode, TargetFps, TargetResolution,
+    UpscaleMode,
 };
 use crate::player::{MpvPlayer, PlaybackState};
 use egui::{
     Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
     Sense, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -93,10 +94,11 @@ pub struct AniPlayerApp {
     show_settings: bool,
     show_danmu_popup: bool,
     show_enhance_popup: bool,
+    show_stats_hud: bool,
+    frame_times: VecDeque<Instant>,
     anime4k_downloading: bool,
     pending_upscale_after_dl: Option<UpscaleMode>,
     is_fullscreen: bool,
-    cursor_hidden: bool,
     last_mouse_move: Instant,
     last_pointer_pos: Option<egui::Pos2>,
 
@@ -163,10 +165,11 @@ impl AniPlayerApp {
             show_settings: false,
             show_danmu_popup: false,
             show_enhance_popup: false,
+            show_stats_hud: false,
+            frame_times: VecDeque::with_capacity(180),
             anime4k_downloading: false,
             pending_upscale_after_dl: None,
             is_fullscreen: false,
-            cursor_hidden: false,
             last_mouse_move: Instant::now(),
             last_pointer_pos: None,
             draft_cookie,
@@ -185,18 +188,16 @@ impl AniPlayerApp {
     }
 
     fn apply_enhancement_silent(&mut self) {
-        // If user saved an Anime4K mode but shaders were removed, fall back gracefully
-        if self.config.upscale_mode.needs_anime4k() && !is_anime4k_installed() {
-            let _ = self.player.apply_enhancement(
-                UpscaleMode::HighQuality,
-                self.config.interp_mode,
-                self.config.deband,
-            );
-            return;
-        }
+        let upscale = if self.config.upscale_mode.needs_anime4k() && !is_anime4k_installed() {
+            UpscaleMode::HighQuality
+        } else {
+            self.config.upscale_mode
+        };
         let _ = self.player.apply_enhancement(
-            self.config.upscale_mode,
+            upscale,
+            self.config.target_resolution,
             self.config.interp_mode,
+            self.config.target_fps,
             self.config.deband,
         );
     }
@@ -211,7 +212,9 @@ impl AniPlayerApp {
         let _ = self.config.save();
         match self.player.apply_enhancement(
             self.config.upscale_mode,
+            self.config.target_resolution,
             self.config.interp_mode,
+            self.config.target_fps,
             self.config.deband,
         ) {
             Ok(()) => self.set_toast(format!("畫質增強：{}", mode.label())),
@@ -219,16 +222,62 @@ impl AniPlayerApp {
         }
     }
 
-    fn select_interp_mode(&mut self, mode: InterpMode) {
-        self.config.interp_mode = mode;
+    fn select_target_resolution(&mut self, res: TargetResolution) {
+        self.config.target_resolution = res;
         let _ = self.config.save();
         match self.player.apply_enhancement(
             self.config.upscale_mode,
+            self.config.target_resolution,
             self.config.interp_mode,
+            self.config.target_fps,
             self.config.deband,
         ) {
-            Ok(()) => self.set_toast(format!("補幀模式：{}", mode.label())),
+            Ok(()) => self.set_toast(format!("超分解析度：{}", res.label())),
+            Err(e) => self.set_toast(format!("套用解析度失敗：{e}")),
+        }
+    }
+
+    fn select_interp_mode(&mut self, mode: InterpMode) {
+        self.config.interp_mode = mode;
+        if mode == InterpMode::Off {
+            self.config.target_fps = TargetFps::Native;
+        } else if self.config.target_fps == TargetFps::Native {
+            self.config.target_fps = TargetFps::Fps60;
+        }
+        let _ = self.config.save();
+        match self.player.apply_enhancement(
+            self.config.upscale_mode,
+            self.config.target_resolution,
+            self.config.interp_mode,
+            self.config.target_fps,
+            self.config.deband,
+        ) {
+            Ok(()) => self.set_toast(format!(
+                "補幀：{} ({})",
+                mode.label(),
+                self.config.target_fps.short_label()
+            )),
             Err(e) => self.set_toast(format!("套用補幀失敗：{e}")),
+        }
+    }
+
+    fn select_target_fps(&mut self, fps: TargetFps) {
+        self.config.target_fps = fps;
+        if fps == TargetFps::Native {
+            self.config.interp_mode = InterpMode::Off;
+        } else if self.config.interp_mode == InterpMode::Off {
+            self.config.interp_mode = InterpMode::SmoothGpu;
+        }
+        let _ = self.config.save();
+        match self.player.apply_enhancement(
+            self.config.upscale_mode,
+            self.config.target_resolution,
+            self.config.interp_mode,
+            self.config.target_fps,
+            self.config.deband,
+        ) {
+            Ok(()) => self.set_toast(format!("目標幀率：{}", fps.label())),
+            Err(e) => self.set_toast(format!("套用幀率失敗：{e}")),
         }
     }
 
@@ -550,9 +599,18 @@ impl AniPlayerApp {
         }
     }
 
+    fn set_fullscreen(&mut self, ctx: &egui::Context, enable: bool) {
+        if self.is_fullscreen == enable {
+            return;
+        }
+        self.is_fullscreen = enable;
+        self.last_mouse_move = Instant::now();
+        ctx.set_cursor_icon(egui::CursorIcon::Default);
+        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(enable));
+    }
+
     fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
-        self.is_fullscreen = !self.is_fullscreen;
-        ctx.send_viewport_cmd(ViewportCommand::Fullscreen(self.is_fullscreen));
+        self.set_fullscreen(ctx, !self.is_fullscreen);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, state: &PlaybackState) {
@@ -565,13 +623,16 @@ impl AniPlayerApp {
                     self.toggle_fullscreen(ctx);
                 }
                 if i.key_pressed(Key::Escape) && self.is_fullscreen {
-                    self.toggle_fullscreen(ctx);
+                    self.set_fullscreen(ctx, false);
                 }
             });
             return;
         }
 
         ctx.input(|i| {
+            if i.modifiers.ctrl && i.key_pressed(Key::I) {
+                self.show_stats_hud = !self.show_stats_hud;
+            }
             if i.key_pressed(Key::Space) {
                 self.player.toggle_pause();
                 self.last_mouse_move = Instant::now();
@@ -622,8 +683,14 @@ impl AniPlayerApp {
             if i.key_pressed(Key::F) || i.key_pressed(Key::F11) {
                 self.toggle_fullscreen(ctx);
             }
-            if i.key_pressed(Key::Escape) && self.is_fullscreen {
-                self.toggle_fullscreen(ctx);
+            if i.key_pressed(Key::Escape) {
+                if self.show_enhance_popup {
+                    self.show_enhance_popup = false;
+                } else if self.show_danmu_popup {
+                    self.show_danmu_popup = false;
+                } else if self.is_fullscreen {
+                    self.set_fullscreen(ctx, false);
+                }
             }
         });
     }
@@ -654,14 +721,35 @@ impl eframe::App for AniPlayerApp {
         let state = self.player.state();
         self.handle_shortcuts(ctx, &state);
 
-        // Keep smooth danmu & seekbar updates while playing or loading
+        // Track actual rendered FPS (1-second rolling window)
+        let now = Instant::now();
+        self.frame_times.push_back(now);
+        while let Some(&front) = self.frame_times.front() {
+            if now.duration_since(front) > Duration::from_secs(1) {
+                self.frame_times.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        // Sync fullscreen state from compositor if reported
+        if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
+            self.is_fullscreen = fs;
+        }
+
+        // Keep smooth danmu, seekbar & target FPS updates while playing or loading
         if (self.view_mode == ViewMode::Player && !state.paused)
             || self.loading
             || self.home_loading
             || self.search_loading
             || self.chrome_login_in_progress
         {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            let interval_ms = match self.config.target_fps {
+                TargetFps::Fps120 => 8,
+                TargetFps::Fps90 => 11,
+                _ => 16,
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
         let osd_visible = self.view_mode == ViewMode::Home
@@ -673,15 +761,9 @@ impl eframe::App for AniPlayerApp {
             || self.show_settings
             || self.dragging_seek;
 
-        // Auto-hide mouse cursor in fullscreen when OSD hides
-        let should_hide_cursor =
-            self.view_mode == ViewMode::Player && self.is_fullscreen && !osd_visible;
-        if should_hide_cursor {
+        // Auto-hide mouse cursor in fullscreen cleanly via CursorIcon::None (Wayland-safe)
+        if self.view_mode == ViewMode::Player && self.is_fullscreen && !osd_visible {
             ctx.set_cursor_icon(egui::CursorIcon::None);
-        }
-        if should_hide_cursor != self.cursor_hidden {
-            self.cursor_hidden = should_hide_cursor;
-            ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!should_hide_cursor));
         }
 
         // Top navigation bar (hidden in idle fullscreen player)
@@ -916,11 +998,74 @@ impl eframe::App for AniPlayerApp {
                     }
                 }
 
-                // 4. Toast notification
+                // 4. Real-time FPS & Performance Monitor HUD (Ctrl+I)
+                if self.show_stats_hud {
+                    let stats = self.player.stats();
+                    let render_fps = self.frame_times.len();
+                    egui::Area::new(egui::Id::new("stats_hud"))
+                        .fixed_pos(rect.left_top() + Vec2::new(14.0, 14.0))
+                        .show(ctx, |ui| {
+                            Frame::NONE
+                                .fill(Color32::from_rgba_unmultiplied(10, 12, 18, 210))
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    Color32::from_rgba_unmultiplied(56, 189, 248, 120),
+                                ))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("📊 即時效能監控 (Ctrl+I 關閉)")
+                                            .strong()
+                                            .size(12.5)
+                                            .color(Color32::from_rgb(125, 211, 252)),
+                                    );
+                                    ui.add_space(4.0);
+                                    let lines = [
+                                        format!("影片來源：{}×{}", stats.source_w, stats.source_h),
+                                        format!(
+                                            "超分渲染：{}×{} ({})",
+                                            stats.fbo_w,
+                                            stats.fbo_h,
+                                            self.config.target_resolution.short_label()
+                                        ),
+                                        format!(
+                                            "影片幀率：{:.2} fps  |  濾鏡輸出：{:.1} fps",
+                                            stats.container_fps, stats.vf_fps
+                                        ),
+                                        format!(
+                                            "畫面渲染：{} fps  |  目標：{}",
+                                            render_fps,
+                                            self.config.target_fps.short_label()
+                                        ),
+                                        format!(
+                                            "畫質增強：{}  |  補幀：{}",
+                                            self.config.upscale_mode.short_label(),
+                                            self.config.interp_mode.label()
+                                        ),
+                                        format!(
+                                            "掉幀統計：輸出 {} / 解碼 {}",
+                                            stats.frame_drops, stats.decoder_drops
+                                        ),
+                                    ];
+                                    for line in lines {
+                                        ui.label(
+                                            RichText::new(line)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(Color32::from_gray(235)),
+                                        );
+                                    }
+                                });
+                        });
+                }
+
+                // 5. Toast notification
                 if let Some((ref text, at)) = self.toast {
                     if at.elapsed() < Duration::from_secs(2) {
+                        let toast_y = if self.show_stats_hud { 165.0 } else { 16.0 };
                         egui::Area::new(egui::Id::new("toast_area"))
-                            .fixed_pos(rect.left_top() + Vec2::new(16.0, 16.0))
+                            .fixed_pos(rect.left_top() + Vec2::new(16.0, toast_y))
                             .show(ctx, |ui| {
                                 Frame::NONE
                                     .fill(Color32::from_rgba_unmultiplied(15, 18, 24, 215))
@@ -1557,11 +1702,21 @@ impl AniPlayerApp {
                                     self.switch_quality(lbl, url);
                                 }
 
-                                // Enhancement (Anime4K / Frame Interpolation) toggle
+                                // Stats HUD toggle (Ctrl+I)
+                                if ui
+                                    .selectable_label(self.show_stats_hud, "📊")
+                                    .on_hover_text("即時幀率與解析度監控 (Ctrl+I)")
+                                    .clicked()
+                                {
+                                    self.show_stats_hud = !self.show_stats_hud;
+                                }
+
+                                // Enhancement (Anime4K / Target Res / Frame Interpolation) toggle
                                 let enh_label = format!(
-                                    "✨ {}/{}",
+                                    "✨ {}/{}/{}",
                                     self.config.upscale_mode.short_label(),
-                                    self.config.interp_mode.short_label()
+                                    self.config.target_resolution.short_label(),
+                                    self.config.target_fps.short_label()
                                 );
                                 if ui
                                     .selectable_label(self.show_enhance_popup, enh_label)
@@ -1635,10 +1790,12 @@ impl AniPlayerApp {
                 });
         }
 
-        // Floating Enhancement (Anime4K + Frame Interpolation) popover
+        // Floating Enhancement (Anime4K + Target Resolution + Target FPS) popover
         if self.show_enhance_popup {
             let mut open = self.show_enhance_popup;
             let mut picked_upscale: Option<UpscaleMode> = None;
+            let mut picked_res: Option<TargetResolution> = None;
+            let mut picked_fps: Option<TargetFps> = None;
             let mut picked_interp: Option<InterpMode> = None;
             let mut trigger_dl = false;
             let mut deband_changed = false;
@@ -1650,7 +1807,7 @@ impl AniPlayerApp {
                 .resizable(false)
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -96.0))
                 .show(ctx, |ui| {
-                    ui.set_min_width(320.0);
+                    ui.set_min_width(350.0);
 
                     ui.label(
                         RichText::new("超解析度 / GPU 著色器 (即時套用)")
@@ -1698,10 +1855,42 @@ impl AniPlayerApp {
                     ui.add_space(6.0);
 
                     ui.label(
-                        RichText::new("補幀 / 提高幀率 (Frame Interpolation)")
+                        RichText::new("超分目標解析度 (GPU FBO 超採樣)")
                             .strong()
                             .color(Color32::from_rgb(125, 211, 252)),
                     );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for &res in TargetResolution::ALL {
+                            if ui
+                                .selectable_label(self.config.target_resolution == res, res.label())
+                                .clicked()
+                            {
+                                picked_res = Some(res);
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.label(
+                        RichText::new("目標更新率 / 補幀 (Frame Interpolation)")
+                            .strong()
+                            .color(Color32::from_rgb(125, 211, 252)),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        for &fps in TargetFps::ALL {
+                            if ui
+                                .selectable_label(self.config.target_fps == fps, fps.short_label())
+                                .clicked()
+                            {
+                                picked_fps = Some(fps);
+                            }
+                        }
+                    });
                     ui.add_space(4.0);
                     for &mode in InterpMode::ALL {
                         if ui
@@ -1732,6 +1921,12 @@ impl AniPlayerApp {
             }
             if let Some(m) = picked_upscale {
                 self.select_upscale_mode(m);
+            }
+            if let Some(r) = picked_res {
+                self.select_target_resolution(r);
+            }
+            if let Some(f) = picked_fps {
+                self.select_target_fps(f);
             }
             if let Some(m) = picked_interp {
                 self.select_interp_mode(m);

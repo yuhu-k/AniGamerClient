@@ -51,7 +51,8 @@ cd /home/yuhu/.gemini/antigravity/scratch/ani-gamer-client
 | `↑` / `↓` | 音量 ±5% |
 | `K` | 跳過 OP / ED (`+85s`) |
 | `D` | 開啟 / 關閉彈幕 |
-| `E` | 開啟 / 關閉 Anime4K 畫質增強與補幀選單 |
+| `E` | 開啟 / 關閉 Anime4K 畫質增強、2K/4K 超分與 60/90/120fps 補幀選單 |
+| `Ctrl+I` | 開啟 / 關閉即時幀率與解析度效能監控 HUD |
 | `S` | 切換集數側邊欄 |
 | `M` | 靜音切換 |
 | `F` / `F11` / 雙擊畫面 | 切換全螢幕 |

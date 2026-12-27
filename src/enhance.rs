@@ -43,11 +43,11 @@ const ANIME4K_FILES: &[(&str, &str)] = &[
     ),
     (
         "Anime4K_AutoDownscalePre_x2.glsl",
-        "Restore/Anime4K_AutoDownscalePre_x2.glsl",
+        "Upscale/Anime4K_AutoDownscalePre_x2.glsl",
     ),
     (
         "Anime4K_AutoDownscalePre_x4.glsl",
-        "Restore/Anime4K_AutoDownscalePre_x4.glsl",
+        "Upscale/Anime4K_AutoDownscalePre_x4.glsl",
     ),
 ];
 
@@ -193,11 +193,108 @@ impl UpscaleMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetResolution {
+    Native,
+    P1080,
+    Qhd2k,
+    Uhd4k,
+}
+
+impl Default for TargetResolution {
+    fn default() -> Self {
+        Self::Native
+    }
+}
+
+impl TargetResolution {
+    pub const ALL: &'static [Self] = &[Self::Native, Self::P1080, Self::Qhd2k, Self::Uhd4k];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "跟隨視窗解析度",
+            Self::P1080 => "1080p (1920×1080)",
+            Self::Qhd2k => "2K (2560×1440)",
+            Self::Uhd4k => "4K (3840×2160)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Native => "原生",
+            Self::P1080 => "1080p",
+            Self::Qhd2k => "2K",
+            Self::Uhd4k => "4K",
+        }
+    }
+
+    /// Compute the FBO dimensions for the given viewport size while preserving aspect ratio.
+    pub fn compute_fbo_size(self, vp_w: i32, vp_h: i32) -> (i32, i32) {
+        let base_w = vp_w.clamp(16, 4096);
+        let base_h = vp_h.clamp(16, 4096);
+        let target_h = match self {
+            Self::Native => return (base_w, base_h),
+            Self::P1080 => 1080,
+            Self::Qhd2k => 1440,
+            Self::Uhd4k => 2160,
+        };
+        let aspect = (base_w as f64) / (base_h as f64);
+        let h = target_h.clamp(16, 4096);
+        let w = ((h as f64) * aspect).round() as i32;
+        (w.clamp(16, 4096), h)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TargetFps {
+    Native,
+    Fps60,
+    Fps90,
+    Fps120,
+}
+
+impl Default for TargetFps {
+    fn default() -> Self {
+        Self::Native
+    }
+}
+
+impl TargetFps {
+    pub const ALL: &'static [Self] = &[Self::Native, Self::Fps60, Self::Fps90, Self::Fps120];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Native => "原生幀率 (24fps)",
+            Self::Fps60 => "60 fps",
+            Self::Fps90 => "90 fps",
+            Self::Fps120 => "120 fps",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Native => "24p",
+            Self::Fps60 => "60fps",
+            Self::Fps90 => "90fps",
+            Self::Fps120 => "120fps",
+        }
+    }
+
+    pub fn numeric(self) -> Option<u32> {
+        match self {
+            Self::Native => None,
+            Self::Fps60 => Some(60),
+            Self::Fps90 => Some(90),
+            Self::Fps120 => Some(120),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterpMode {
     Off,
     SmoothGpu,
     UltraSmoothGpu,
-    Motion60Cpu,
+    BlendFilter,
 }
 
 impl Default for InterpMode {
@@ -211,24 +308,15 @@ impl InterpMode {
         Self::Off,
         Self::SmoothGpu,
         Self::UltraSmoothGpu,
-        Self::Motion60Cpu,
+        Self::BlendFilter,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "關閉（原生 24fps）",
+            Self::Off => "關閉補幀",
             Self::SmoothGpu => "GPU 流暢補幀（Oversample，推薦）",
             Self::UltraSmoothGpu => "GPU 柔滑補幀（Sphinx）",
-            Self::Motion60Cpu => "動態補償 60fps（minterpolate，較吃 CPU）",
-        }
-    }
-
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Off => "24p",
-            Self::SmoothGpu => "平滑",
-            Self::UltraSmoothGpu => "柔滑",
-            Self::Motion60Cpu => "60fps",
+            Self::BlendFilter => "輕量幀混合補幀（Blend）",
         }
     }
 }
@@ -322,5 +410,7 @@ mod tests {
         assert!(UpscaleMode::Anime4kAFast.needs_anime4k());
         assert_eq!(UpscaleMode::Anime4kAFast.shader_filenames().len(), 6);
         assert_eq!(UpscaleMode::Anime4kAHq.shader_filenames().len(), 7);
+        assert_eq!(TargetResolution::Qhd2k.compute_fbo_size(1280, 720), (2560, 1440));
+        assert_eq!(TargetResolution::Uhd4k.compute_fbo_size(1920, 1080), (3840, 2160));
     }
 }

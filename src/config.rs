@@ -1,4 +1,4 @@
-use crate::enhance::{InterpMode, UpscaleMode};
+use crate::enhance::{InterpMode, TargetFps, TargetResolution, UpscaleMode};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -21,7 +21,9 @@ pub struct AppConfig {
     pub danmu_area_ratio: f32,
     pub preferred_quality: String,
     pub upscale_mode: UpscaleMode,
+    pub target_resolution: TargetResolution,
     pub interp_mode: InterpMode,
+    pub target_fps: TargetFps,
     pub deband: bool,
 }
 
@@ -38,7 +40,9 @@ impl Default for AppConfig {
             danmu_area_ratio: 0.78,
             preferred_quality: "1080p".to_string(),
             upscale_mode: UpscaleMode::HighQuality,
+            target_resolution: TargetResolution::Native,
             interp_mode: InterpMode::Off,
+            target_fps: TargetFps::Native,
             deband: true,
         }
     }
