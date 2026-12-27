@@ -205,11 +205,19 @@ pub fn build_http_client(cookie: &str, user_agent: &str) -> Result<reqwest::Clie
 
 pub async fn fetch_home_recent(cookie: &str, user_agent: &str) -> Result<Vec<HomeAnimeCard>> {
     let client = build_http_client(cookie, user_agent)?;
-    let resp = client
-        .get(ANI_REFERER)
-        .send()
-        .await
-        .context("讀取動畫瘋首頁失敗")?;
+    let is_logged_in = cookie.contains("BAHAID=");
+
+    let home_fut = client.get(ANI_REFERER).send();
+    let gather_fut = async {
+        if !is_logged_in {
+            return HashSet::new();
+        }
+        fetch_my_gather_sns(&client).await
+    };
+
+    let (home_res, fav_sns) = tokio::join!(home_fut, gather_fut);
+
+    let resp = home_res.context("讀取動畫瘋首頁失敗")?;
     let status = resp.status();
     let html = resp.text().await.unwrap_or_default();
 
@@ -219,11 +227,83 @@ pub async fn fetch_home_recent(cookie: &str, user_agent: &str) -> Result<Vec<Hom
         ));
     }
 
-    let cards = parse_home_recent_html(&html);
+    let mut cards = parse_home_recent_html(&html);
     if cards.is_empty() {
         return Err(anyhow!("未從動畫瘋首頁解析到近期更新動畫（HTTP {status}）"));
     }
+
+    if !fav_sns.is_empty() {
+        for card in &mut cards {
+            if (!card.anime_sn.is_empty() && fav_sns.contains(&card.anime_sn))
+                || fav_sns.contains(&card.sn)
+            {
+                card.is_favorite = true;
+            }
+        }
+    }
+
+    let matched_favs = cards.iter().filter(|c| c.is_favorite).count();
+    eprintln!(
+        "[ani-api] home: total={} cards, mygather fav_sns={}, matched_favs={}",
+        cards.len(),
+        fav_sns.len(),
+        matched_favs
+    );
     Ok(cards)
+}
+
+async fn fetch_my_gather_sns(client: &reqwest::Client) -> HashSet<String> {
+    let mut fav_sns = HashSet::new();
+    // Fetch up to 3 pages of mygather.php so users with large collections get all recent favorites
+    for page in 1..=3 {
+        let url = if page == 1 {
+            format!("{ANI_ORIGIN}/mygather.php")
+        } else {
+            format!("{ANI_ORIGIN}/mygather.php?page={page}")
+        };
+        let Ok(resp) = client
+            .get(&url)
+            .header(REFERER, ANI_REFERER)
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let html = resp.text().await.unwrap_or_default();
+        let before = fav_sns.len();
+        parse_my_gather_sns(&html, &mut fav_sns);
+        // Stop early if this page yielded no new entries or has no next page link
+        if fav_sns.len() == before || !html.contains(&format!("page={}", page + 1)) {
+            break;
+        }
+    }
+    fav_sns
+}
+
+pub fn parse_my_gather_sns(html: &str, out: &mut HashSet<String>) {
+    let ref_re = Regex::new(r#"animeRef\.php\?sn=(\d+)"#).unwrap();
+    let data_re = Regex::new(r#"data-animesn=['"](\d+)['"]"#).unwrap();
+    let toggle_re = Regex::new(r#"toggleGather\(\s*\d+\s*,\s*(\d+)"#).unwrap();
+
+    // Limit to main gather list area if present so we don't pick up unrelated banner links
+    let scope = html
+        .find("theme-list-block")
+        .or_else(|| html.find("mygather"))
+        .map(|i| &html[i..])
+        .unwrap_or(html);
+
+    for cap in ref_re.captures_iter(scope) {
+        out.insert(cap[1].to_string());
+    }
+    for cap in data_re.captures_iter(scope) {
+        out.insert(cap[1].to_string());
+    }
+    for cap in toggle_re.captures_iter(scope) {
+        out.insert(cap[1].to_string());
+    }
 }
 
 pub async fn fetch_cover_rgba(url: &str, user_agent: &str) -> Result<(usize, usize, Vec<u8>)> {
@@ -404,12 +484,8 @@ pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
     let split_pat = if html.contains(marker) { marker } else { marker_dq };
 
     for chunk in html.split(split_pat).skip(1) {
-        // Skip hidden duplicate cards used for mobile/alternate view
-        let head: String = chunk.chars().take(120).collect();
-        if head.contains("newanime-content-hide") {
-            continue;
-        }
-
+        // Do NOT skip `newanime-content-hide`: ani.gamer.com.tw puts items 19..53 inside
+        // collapsed `newanime-content-hide` blocks, and `seen_sn` already deduplicates them.
         let Some(sn_cap) = sn_re.captures(chunk) else {
             continue;
         };
@@ -1113,5 +1189,19 @@ mod tests {
         assert_eq!(cards[0].time_label, "2026/01");
         assert_eq!(cards[0].episode, "共10集");
         assert!(cards[0].is_favorite);
+    }
+
+    #[test]
+    fn test_parse_my_gather_sns() {
+        let html = r#"
+<div class="theme-list-block">
+<a href='animeRef.php?sn=114206' class='theme-list-main'></a>
+<div onclick='animefun.toggleGather(146146, 114209, $(this), "btn-is-active");'></div>
+</div>
+"#;
+        let mut sns = HashSet::new();
+        parse_my_gather_sns(html, &mut sns);
+        assert!(sns.contains("114206"));
+        assert!(sns.contains("114209"));
     }
 }
