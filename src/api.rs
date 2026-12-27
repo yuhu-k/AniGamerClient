@@ -279,6 +279,18 @@ pub async fn search_anime(
         html.len(),
         cards.len()
     );
+    if cards.is_empty() {
+        let has_tlm = html.contains("theme-list-main");
+        let has_ref = html.contains("animeRef.php");
+        let has_tlb = html.contains("theme-list-block");
+        let snippet: String = html
+            .find("theme-list-block")
+            .map(|idx| html[idx..].chars().take(280).collect())
+            .unwrap_or_else(|| html.chars().take(200).collect());
+        eprintln!(
+            "[ani-api] search.php debug: has_theme_list_main={has_tlm}, has_animeRef={has_ref}, has_theme_list_block={has_tlb}, snippet={snippet:?}"
+        );
+    }
     Ok(cards)
 }
 
@@ -286,21 +298,38 @@ pub fn parse_search_html(html: &str) -> Vec<HomeAnimeCard> {
     let mut cards = Vec::new();
     let mut seen = HashSet::new();
 
-    let href_re = Regex::new(r#"href=['"][^'"]*(animeRef|animeVideo)\.php\?sn=(\d+)['"]"#).unwrap();
-    let cover_re = Regex::new(r#"(?i)(?:data-src|src)=['"](https?://[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]"#).unwrap();
-    let title_re = Regex::new(r#"(?s)<p\s+class=['"][^'"]*theme-name[^'"]*['"][^>]*>(.*?)</p>"#).unwrap();
-    let time_re = Regex::new(r#"(?s)<p\s+class=['"][^'"]*theme-time[^'"]*['"][^>]*>(.*?)</p>"#).unwrap();
-    let ep_re = Regex::new(r#"(?s)<span\s+class=['"][^'"]*theme-number[^'"]*['"][^>]*>(.*?)</span>"#).unwrap();
+    let href_re =
+        Regex::new(r#"(?i)href\s*=\s*['"][^'"]*(animeRef|animeVideo)\.php\?[^'"]*sn=(\d+)"#)
+            .unwrap();
+    let cover_re = Regex::new(
+        r#"(?i)(?:data-src|src)\s*=\s*['"](https?://[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]"#,
+    )
+    .unwrap();
+    let title_re =
+        Regex::new(r#"(?is)<p[^>]*class=['"][^'"]*theme-name[^'"]*['"][^>]*>(.*?)</p>"#).unwrap();
+    let alt_re = Regex::new(r#"(?i)alt\s*=\s*['"]([^'"]+)['"]"#).unwrap();
+    let time_re =
+        Regex::new(r#"(?is)<p[^>]*class=['"][^'"]*theme-time[^'"]*['"][^>]*>(.*?)</p>"#).unwrap();
+    let ep_re =
+        Regex::new(r#"(?is)<span[^>]*class=['"][^'"]*theme-number[^'"]*['"][^>]*>(.*?)</span>"#)
+            .unwrap();
 
-    // Match each <a ... class='...theme-list-main...' ...>...</a> block
-    let card_re = Regex::new(r#"(?s)<a\s+[^>]*class=['"][^'"]*theme-list-main[^'"]*['"][^>]*>.*?</a>"#).unwrap();
+    // Limit to search results section if present (avoid matching header/banner links)
+    let search_scope = html
+        .find("theme-list-block")
+        .map(|i| &html[i..])
+        .unwrap_or(html);
 
-    for m in card_re.find_iter(html) {
-        let block = m.as_str();
+    // Split by each `<a` anchor tag — completely immune to attribute order, newlines, or quote style
+    for raw_part in search_scope.split("<a").skip(1) {
+        let block = raw_part.split("</a>").next().unwrap_or(raw_part);
+        if !block.contains("theme-list-main") && !block.contains("theme-name") {
+            continue;
+        }
         let Some(href_cap) = href_re.captures(block) else {
             continue;
         };
-        let is_ref = &href_cap[1] == "animeRef";
+        let is_ref = href_cap[1].eq_ignore_ascii_case("animeRef");
         let sn = href_cap[2].to_string();
         if !seen.insert((is_ref, sn.clone())) {
             continue;
@@ -309,6 +338,13 @@ pub fn parse_search_html(html: &str) -> Vec<HomeAnimeCard> {
         let title = title_re
             .captures(block)
             .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                alt_re
+                    .captures(block)
+                    .map(|c| strip_html_tags(&c[1]).trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "anime_pic")
+            })
             .unwrap_or_else(|| format!("sn={sn}"));
 
         let time_label = time_re
