@@ -8,7 +8,7 @@ mod ui;
 
 use anyhow::Result;
 use clap::Parser;
-use config::{AppConfig, DEFAULT_SN};
+use config::AppConfig;
 use player::MpvPlayer;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,9 +21,9 @@ use ui::AniPlayerApp;
     about = "Native Rust GPU-accelerated video player & danmu engine for Bahamut Ani-Gamer"
 )]
 struct Cli {
-    /// Target anime sn (e.g. 53391), ani.gamer.com.tw URL, direct .m3u8 URL, or local video file
-    #[arg(default_value = DEFAULT_SN)]
-    target: String,
+    /// Optional target anime sn (e.g. 53391), ani.gamer.com.tw URL, direct .m3u8 URL, or local video file.
+    /// If omitted, launches directly to the Recently Updated Home page.
+    target: Option<String>,
 }
 
 fn load_system_cjk_font(ctx: &egui::Context) {

@@ -1,22 +1,45 @@
 //! Custom native Rust video player UI built with `eframe` / `egui`.
 
-use crate::api::{load_target, Episode, LoadedAnime, QualityVariant};
+use crate::api::{
+    fetch_cover_rgba, fetch_home_recent, load_target, Episode, HomeAnimeCard, LoadedAnime,
+    QualityVariant,
+};
 use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, ChromeLoginResult};
 use crate::config::AppConfig;
 use crate::danmu::DanmuEngine;
 use crate::player::{MpvPlayer, PlaybackState};
 use egui::{
-    Align, Color32, Frame, Key, Layout, Margin, RichText, Rounding, ScrollArea, Sense, Slider,
-    Stroke, Vec2, ViewportCommand,
+    Align, Color32, ColorImage, Frame, Key, Layout, Margin, RichText, Rounding, ScrollArea, Sense,
+    Slider, Stroke, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Home,
+    Player,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HomeFilter {
+    All,
+    Favorites,
+}
+
 enum AsyncEvent {
     Loaded(Result<LoadedAnime, String>),
     ChromeLoginDone(Result<ChromeLoginResult, String>),
+    HomeLoaded(Result<Vec<HomeAnimeCard>, String>),
+    CoverLoaded {
+        url: String,
+        width: usize,
+        height: usize,
+        rgba: Vec<u8>,
+    },
 }
 
 pub struct AniPlayerApp {
@@ -29,6 +52,7 @@ pub struct AniPlayerApp {
     rx: Receiver<AsyncEvent>,
 
     // Navigation & metadata
+    view_mode: ViewMode,
     input_text: String,
     current_sn: Option<String>,
     title: String,
@@ -36,6 +60,15 @@ pub struct AniPlayerApp {
     master_url: Option<String>,
     qualities: Vec<QualityVariant>,
     active_quality: String,
+
+    // Home page (recently updated anime & favorites)
+    home_cards: Vec<HomeAnimeCard>,
+    home_loading: bool,
+    home_error: Option<String>,
+    home_filter: HomeFilter,
+    home_search: String,
+    cover_textures: HashMap<String, TextureHandle>,
+    cover_loading: HashSet<String>,
 
     // Status & UI state
     loading: bool,
@@ -66,7 +99,7 @@ impl AniPlayerApp {
         rt: tokio::runtime::Runtime,
         player: Arc<MpvPlayer>,
         config: AppConfig,
-        initial_target: String,
+        initial_target: Option<String>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         player.set_http_headers(&config.cookie, &config.user_agent);
@@ -74,6 +107,7 @@ impl AniPlayerApp {
         let draft_cookie = config.cookie.clone();
         let draft_ua = config.user_agent.clone();
         let baha_id = extract_baha_id(&config.cookie);
+        let start_in_player = initial_target.is_some();
 
         let mut app = Self {
             rt,
@@ -82,13 +116,25 @@ impl AniPlayerApp {
             config,
             tx,
             rx,
-            input_text: initial_target.clone(),
+            view_mode: if start_in_player {
+                ViewMode::Player
+            } else {
+                ViewMode::Home
+            },
+            input_text: initial_target.clone().unwrap_or_default(),
             current_sn: None,
             title: "巴哈姆特動畫瘋 Rust Player".to_string(),
             episodes: Vec::new(),
             master_url: None,
             qualities: Vec::new(),
             active_quality: "Auto".to_string(),
+            home_cards: Vec::new(),
+            home_loading: false,
+            home_error: None,
+            home_filter: HomeFilter::All,
+            home_search: String::new(),
+            cover_textures: HashMap::new(),
+            cover_loading: HashSet::new(),
             loading: false,
             chrome_login_in_progress: false,
             chrome_login_cancel: None,
@@ -108,8 +154,49 @@ impl AniPlayerApp {
             seek_preview: 0.0,
         };
 
-        app.trigger_load(initial_target);
+        if let Some(target) = initial_target {
+            app.trigger_load(target);
+        } else {
+            app.trigger_load_home();
+        }
         app
+    }
+
+    fn trigger_load_home(&mut self) {
+        self.home_loading = true;
+        self.home_error = None;
+        let tx = self.tx.clone();
+        let cookie = self.config.cookie.clone();
+        let ua = self.config.user_agent.clone();
+        self.rt.spawn(async move {
+            let res = fetch_home_recent(&cookie, &ua)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(AsyncEvent::HomeLoaded(res));
+        });
+    }
+
+    fn request_cover(&mut self, url: &str) {
+        if url.is_empty()
+            || self.cover_textures.contains_key(url)
+            || self.cover_loading.contains(url)
+        {
+            return;
+        }
+        self.cover_loading.insert(url.to_string());
+        let tx = self.tx.clone();
+        let url_owned = url.to_string();
+        let ua = self.config.user_agent.clone();
+        self.rt.spawn(async move {
+            if let Ok((width, height, rgba)) = fetch_cover_rgba(&url_owned, &ua).await {
+                let _ = tx.send(AsyncEvent::CoverLoaded {
+                    url: url_owned,
+                    width,
+                    height,
+                    rgba,
+                });
+            }
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -121,6 +208,7 @@ impl AniPlayerApp {
         if trimmed.is_empty() {
             return;
         }
+        self.view_mode = ViewMode::Player;
         self.input_text = trimmed.clone();
         self.loading = true;
         self.notice = None;
@@ -229,16 +317,47 @@ impl AniPlayerApp {
                     self.draft_ua = self.config.user_agent.clone();
                     let _ = self.config.save();
 
-                    // Bring the native Rust player back to focus and reload the video
+                    // Bring the native Rust player back to focus and reload current view
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    self.set_toast(format!("✅ 登入成功：{}，正在載入影片...", res.baha_id));
-                    let target = self.input_text.clone();
-                    self.trigger_load(target);
+                    if self.view_mode == ViewMode::Home {
+                        self.set_toast(format!("✅ 登入成功：{}，正在更新主頁收藏狀態...", res.baha_id));
+                        self.trigger_load_home();
+                    } else {
+                        self.set_toast(format!("✅ 登入成功：{}，正在載入影片...", res.baha_id));
+                        let target = self.input_text.clone();
+                        self.trigger_load(target);
+                    }
                 }
                 AsyncEvent::ChromeLoginDone(Err(err)) => {
                     self.chrome_login_in_progress = false;
                     self.chrome_login_cancel = None;
-                    self.notice = Some(err);
+                    if self.view_mode == ViewMode::Home {
+                        self.home_error = Some(err);
+                    } else {
+                        self.notice = Some(err);
+                    }
+                }
+                AsyncEvent::HomeLoaded(Ok(cards)) => {
+                    self.home_loading = false;
+                    self.home_error = None;
+                    let fav_count = cards.iter().filter(|c| c.is_favorite).count();
+                    let total = cards.len();
+                    self.home_cards = cards;
+                    self.set_toast(format!("已更新 {total} 部近期動畫（收藏 {fav_count} 部）"));
+                }
+                AsyncEvent::HomeLoaded(Err(err)) => {
+                    self.home_loading = false;
+                    self.home_error = Some(err);
+                }
+                AsyncEvent::CoverLoaded {
+                    url,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    let img = ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    let tex = ctx.load_texture(url.clone(), img, TextureOptions::LINEAR);
+                    self.cover_textures.insert(url, tex);
                 }
             }
         }
@@ -279,6 +398,17 @@ impl AniPlayerApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context, state: &PlaybackState) {
         if ctx.wants_keyboard_input() || self.show_settings {
+            return;
+        }
+        if self.view_mode != ViewMode::Player {
+            ctx.input(|i| {
+                if i.key_pressed(Key::F11) {
+                    self.toggle_fullscreen(ctx);
+                }
+                if i.key_pressed(Key::Escape) && self.is_fullscreen {
+                    self.toggle_fullscreen(ctx);
+                }
+            });
             return;
         }
 
@@ -362,12 +492,17 @@ impl eframe::App for AniPlayerApp {
         let state = self.player.state();
         self.handle_shortcuts(ctx, &state);
 
-        // Keep smooth danmu & seekbar updates while playing or waiting for Chrome login
-        if !state.paused || self.loading || self.chrome_login_in_progress {
+        // Keep smooth danmu & seekbar updates while playing or loading
+        if (self.view_mode == ViewMode::Player && !state.paused)
+            || self.loading
+            || self.home_loading
+            || self.chrome_login_in_progress
+        {
             ctx.request_repaint_after(Duration::from_millis(16));
         }
 
-        let osd_visible = !self.is_fullscreen
+        let osd_visible = self.view_mode == ViewMode::Home
+            || !self.is_fullscreen
             || self.last_mouse_move.elapsed() < Duration::from_secs(3)
             || state.paused
             || self.show_danmu_popup
@@ -375,7 +510,8 @@ impl eframe::App for AniPlayerApp {
             || self.dragging_seek;
 
         // Auto-hide mouse cursor in fullscreen when OSD hides
-        let should_hide_cursor = self.is_fullscreen && !osd_visible;
+        let should_hide_cursor =
+            self.view_mode == ViewMode::Player && self.is_fullscreen && !osd_visible;
         if should_hide_cursor {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
@@ -384,8 +520,8 @@ impl eframe::App for AniPlayerApp {
             ctx.send_viewport_cmd(ViewportCommand::CursorVisible(!should_hide_cursor));
         }
 
-        // Top navigation bar (hidden in idle fullscreen)
-        if !self.is_fullscreen || osd_visible {
+        // Top navigation bar (hidden in idle fullscreen player)
+        if self.view_mode == ViewMode::Home || !self.is_fullscreen || osd_visible {
             egui::TopBottomPanel::top("top_bar")
                 .frame(
                     Frame::none()
@@ -394,34 +530,58 @@ impl eframe::App for AniPlayerApp {
                 )
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("▶ 動畫瘋")
+                        let home_btn = ui.selectable_label(
+                            self.view_mode == ViewMode::Home,
+                            RichText::new("🏠 首頁")
                                 .strong()
                                 .color(Color32::from_rgb(0, 180, 216)),
                         );
+                        if home_btn.clicked() {
+                            if self.view_mode == ViewMode::Player {
+                                self.player.set_paused(true);
+                            }
+                            self.view_mode = ViewMode::Home;
+                            if self.home_cards.is_empty() && !self.home_loading {
+                                self.trigger_load_home();
+                            }
+                        }
+
+                        if self.current_sn.is_some() || self.master_url.is_some() {
+                            let player_btn = ui.selectable_label(
+                                self.view_mode == ViewMode::Player,
+                                RichText::new("▶ 播放器").strong(),
+                            );
+                            if player_btn.clicked() {
+                                self.view_mode = ViewMode::Player;
+                            }
+                        }
 
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut self.input_text)
-                                .hint_text("輸入 sn (如 53391)、動畫瘋網址、.m3u8 或本機影片路徑...")
-                                .desired_width(340.0),
+                                .hint_text("輸入 sn (如 53391)、動畫瘋網址、.m3u8 或本機影片...")
+                                .desired_width(300.0),
                         );
                         if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             let target = self.input_text.clone();
                             self.trigger_load(target);
                         }
 
-                        if ui.button(if self.loading { "載入中..." } else { "播放" }).clicked() {
+                        if ui
+                            .button(if self.loading { "載入中..." } else { "播放" })
+                            .clicked()
+                        {
                             let target = self.input_text.clone();
                             self.trigger_load(target);
                         }
 
-                        ui.separator();
-
-                        ui.label(
-                            RichText::new(&self.title)
-                                .color(Color32::from_gray(230))
-                                .strong(),
-                        );
+                        if self.view_mode == ViewMode::Player {
+                            ui.separator();
+                            ui.label(
+                                RichText::new(&self.title)
+                                    .color(Color32::from_gray(230))
+                                    .strong(),
+                            );
+                        }
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui.button("⚙ 設定").clicked() {
@@ -459,23 +619,34 @@ impl eframe::App for AniPlayerApp {
                                         .color(Color32::from_rgb(125, 211, 252))
                                         .strong(),
                                 )
-                                .on_hover_text("開啟 Chrome 完成巴哈姆特登入後自動同步 Cookie 並跳回播放")
+                                .on_hover_text("開啟專屬 Chrome 完成巴哈姆特登入後自動同步 Cookie 並跳回")
                                 .clicked()
                             {
                                 self.start_chrome_login();
                             }
 
-                            let ep_label = if self.episodes.is_empty() {
-                                "集數".to_string()
-                            } else {
-                                format!("集數 ({})", self.episodes.len())
-                            };
-                            if ui.selectable_label(self.show_sidebar, ep_label).clicked() {
-                                self.show_sidebar = !self.show_sidebar;
+                            if self.view_mode == ViewMode::Player {
+                                let ep_label = if self.episodes.is_empty() {
+                                    "集數".to_string()
+                                } else {
+                                    format!("集數 ({})", self.episodes.len())
+                                };
+                                if ui.selectable_label(self.show_sidebar, ep_label).clicked() {
+                                    self.show_sidebar = !self.show_sidebar;
+                                }
                             }
                         });
                     });
                 });
+        }
+
+        // Home Page View (Recently Updated Anime + Favorites Toggle)
+        if self.view_mode == ViewMode::Home {
+            self.draw_home_view(ctx);
+            if self.show_settings {
+                self.draw_settings_modal(ctx);
+            }
+            return;
         }
 
         // Optional right episode sidebar
@@ -617,6 +788,350 @@ impl eframe::App for AniPlayerApp {
 }
 
 impl AniPlayerApp {
+    fn draw_home_view(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(
+                Frame::none()
+                    .fill(Color32::from_rgb(14, 16, 22))
+                    .inner_margin(Margin::symmetric(18.0, 14.0)),
+            )
+            .show(ctx, |ui| {
+                let total_count = self.home_cards.len();
+                let fav_count = self.home_cards.iter().filter(|c| c.is_favorite).count();
+
+                // Header bar: title + All / Favorites toggle + search + refresh
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("近期更新動畫")
+                            .size(20.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.add_space(12.0);
+
+                    if ui
+                        .selectable_label(
+                            self.home_filter == HomeFilter::All,
+                            RichText::new(format!("📺 全部 ({total_count})")).size(14.0),
+                        )
+                        .clicked()
+                    {
+                        self.home_filter = HomeFilter::All;
+                    }
+
+                    if ui
+                        .selectable_label(
+                            self.home_filter == HomeFilter::Favorites,
+                            RichText::new(format!("⭐ 只看我的收藏 ({fav_count})"))
+                                .size(14.0)
+                                .color(Color32::from_rgb(251, 191, 36)),
+                        )
+                        .clicked()
+                    {
+                        self.home_filter = HomeFilter::Favorites;
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(if self.home_loading {
+                                "更新中..."
+                            } else {
+                                "🔄 重新整理"
+                            })
+                            .clicked()
+                        {
+                            self.trigger_load_home();
+                        }
+
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.home_search)
+                                .hint_text("🔍 篩選動畫名稱...")
+                                .desired_width(200.0),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                if self.chrome_login_in_progress {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("🔑 請在開啟的 Chrome 視窗完成巴哈姆特登入，完成後將自動更新主頁收藏狀態...")
+                                .size(16.0)
+                                .color(Color32::from_rgb(255, 196, 61)),
+                        );
+                    });
+                    return;
+                }
+
+                if self.home_loading && self.home_cards.is_empty() {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(
+                            RichText::new("正在載入巴哈姆特動畫瘋近期更新清單...")
+                                .size(16.0)
+                                .color(Color32::from_rgb(56, 189, 248)),
+                        );
+                    });
+                    return;
+                }
+
+                if let Some(ref err) = self.home_error.clone() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(
+                            RichText::new(format!("⚠ {err}"))
+                                .size(15.0)
+                                .color(Color32::from_rgb(255, 196, 61)),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("🔄 重試").clicked() {
+                                self.trigger_load_home();
+                            }
+                            if ui.button("🔑 Chrome 登入").clicked() {
+                                self.start_chrome_login();
+                            }
+                        });
+                    });
+                    return;
+                }
+
+                if self.home_filter == HomeFilter::Favorites && self.baha_id.is_none() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        ui.label(
+                            RichText::new("尚未登入巴哈姆特帳號，無法辨識您的收藏清單")
+                                .size(16.0)
+                                .color(Color32::from_gray(220)),
+                        );
+                        ui.add_space(12.0);
+                        if ui
+                            .button(
+                                RichText::new("🔑 使用 Chrome 登入以同步我的收藏")
+                                    .size(15.0)
+                                    .strong()
+                                    .color(Color32::from_rgb(125, 211, 252)),
+                            )
+                            .clicked()
+                        {
+                            self.start_chrome_login();
+                        }
+                    });
+                    return;
+                }
+
+                let query = self.home_search.trim().to_lowercase();
+                let filtered: Vec<HomeAnimeCard> = self
+                    .home_cards
+                    .iter()
+                    .filter(|c| match self.home_filter {
+                        HomeFilter::All => true,
+                        HomeFilter::Favorites => c.is_favorite,
+                    })
+                    .filter(|c| {
+                        query.is_empty()
+                            || c.title.to_lowercase().contains(&query)
+                            || c.sn.contains(&query)
+                    })
+                    .cloned()
+                    .collect();
+
+                if filtered.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(60.0);
+                        let msg = if self.home_filter == HomeFilter::Favorites {
+                            "近期更新中沒有您加入收藏的動畫（或請試著重新整理 / 切換回「全部」）"
+                        } else {
+                            "找不到符合篩選條件的動畫"
+                        };
+                        ui.label(RichText::new(msg).size(15.0).color(Color32::from_gray(170)));
+                    });
+                    return;
+                }
+
+                // Request async cover thumbnails for visible cards
+                for card in &filtered {
+                    self.request_cover(&card.cover_url);
+                }
+
+                let avail_w = ui.available_width();
+                let card_w = 182.0_f32;
+                let spacing = 14.0_f32;
+                let cols = (((avail_w + spacing) / (card_w + spacing)).floor() as usize).max(2);
+
+                let mut clicked_sn: Option<String> = None;
+
+                ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for row in filtered.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(spacing, spacing);
+                                for card in row {
+                                    if self.draw_anime_card(ui, card, card_w) {
+                                        clicked_sn = Some(card.sn.clone());
+                                    }
+                                }
+                            });
+                            ui.add_space(spacing);
+                        }
+                    });
+
+                if let Some(sn) = clicked_sn {
+                    self.trigger_load(sn);
+                }
+
+                // Toast notification on Home view
+                if let Some((ref text, at)) = self.toast {
+                    if at.elapsed() < Duration::from_secs(2) {
+                        egui::Area::new(egui::Id::new("home_toast_area"))
+                            .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+                            .show(ctx, |ui| {
+                                Frame::none()
+                                    .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 230))
+                                    .rounding(Rounding::same(6.0))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 189, 248)))
+                                    .inner_margin(Margin::symmetric(12.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(text).color(Color32::WHITE));
+                                    });
+                            });
+                    }
+                }
+            });
+    }
+
+    fn draw_anime_card(&self, ui: &mut egui::Ui, card: &HomeAnimeCard, width: f32) -> bool {
+        let cover_h = 236.0_f32;
+        let total_h = cover_h + 52.0;
+
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, total_h), Sense::click());
+        let hovered = resp.hovered();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+
+        let painter = ui.painter();
+        let bg = if hovered {
+            Color32::from_rgb(32, 37, 48)
+        } else {
+            Color32::from_rgb(22, 25, 33)
+        };
+        let border = if hovered {
+            Stroke::new(1.5_f32, Color32::from_rgb(56, 189, 248))
+        } else if card.is_favorite {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(251, 191, 36, 130))
+        } else {
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18))
+        };
+
+        painter.rect(rect, Rounding::same(8.0), bg, border);
+
+        // Cover area
+        let cover_rect = egui::Rect::from_min_size(
+            rect.min + Vec2::new(6.0, 6.0),
+            Vec2::new(width - 12.0, cover_h - 6.0),
+        );
+
+        if let Some(tex) = self.cover_textures.get(&card.cover_url) {
+            painter.image(
+                tex.id(),
+                cover_rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(cover_rect, Rounding::same(6.0), Color32::from_rgb(30, 34, 44));
+            painter.text(
+                cover_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "載入封面...",
+                egui::FontId::proportional(12.0),
+                Color32::from_gray(130),
+            );
+        }
+
+        // Top-left update time pill
+        if !card.time_label.is_empty() {
+            let pill_rect = egui::Rect::from_min_size(
+                cover_rect.left_top() + Vec2::new(5.0, 5.0),
+                Vec2::new(56.0, 20.0),
+            );
+            painter.rect_filled(
+                pill_rect,
+                Rounding::same(4.0),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+            );
+            painter.text(
+                pill_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!("🕒 {}", card.time_label),
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
+
+        // Top-right favorite badge
+        if card.is_favorite {
+            let fav_rect = egui::Rect::from_min_size(
+                egui::pos2(cover_rect.right() - 52.0, cover_rect.top() + 5.0),
+                Vec2::new(47.0, 20.0),
+            );
+            painter.rect_filled(
+                fav_rect,
+                Rounding::same(4.0),
+                Color32::from_rgba_unmultiplied(180, 120, 0, 225),
+            );
+            painter.text(
+                fav_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "⭐ 收藏",
+                egui::FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+        }
+
+        // Bottom-right episode badge
+        if !card.episode.is_empty() {
+            let ep_w = (card.episode.chars().count() as f32 * 11.0 + 14.0).clamp(48.0, 96.0);
+            let ep_rect = egui::Rect::from_min_size(
+                egui::pos2(cover_rect.right() - ep_w - 5.0, cover_rect.bottom() - 25.0),
+                Vec2::new(ep_w, 20.0),
+            );
+            painter.rect_filled(
+                ep_rect,
+                Rounding::same(4.0),
+                Color32::from_rgba_unmultiplied(0, 145, 185, 225),
+            );
+            painter.text(
+                ep_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &card.episode,
+                egui::FontId::proportional(11.5),
+                Color32::WHITE,
+            );
+        }
+
+        // Title below cover
+        let title_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 8.0, cover_rect.bottom() + 6.0),
+            egui::pos2(rect.right() - 8.0, rect.bottom() - 6.0),
+        );
+        let galley = ui.painter().layout(
+            card.title.clone(),
+            egui::FontId::proportional(13.0),
+            Color32::from_gray(240),
+            title_rect.width(),
+        );
+        ui.painter()
+            .with_clip_rect(title_rect)
+            .galley(title_rect.left_top(), galley, Color32::WHITE);
+
+        resp.clicked()
+    }
+
     fn draw_osd_bar(&mut self, ctx: &egui::Context, video_rect: egui::Rect, state: &PlaybackState) {
         let bar_height = 76.0;
         let bar_pos = egui::pos2(video_rect.left() + 12.0, video_rect.bottom() - bar_height - 10.0);
@@ -891,9 +1406,13 @@ impl AniPlayerApp {
                             self.set_toast(format!("儲存失敗：{e}"));
                         } else {
                             self.set_toast("已儲存 Cookie 設定並重新載入");
-                            let target = self.input_text.clone();
                             self.show_settings = false;
-                            self.trigger_load(target);
+                            if self.view_mode == ViewMode::Home {
+                                self.trigger_load_home();
+                            } else {
+                                let target = self.input_text.clone();
+                                self.trigger_load(target);
+                            }
                         }
                     }
                     if ui.button("登出 / 清除 Cookie").clicked() {

@@ -4,6 +4,9 @@
 
 ## 架構與特色
 
+- **近期更新主頁與我的收藏篩選 (`src/ui.rs`, `src/api.rs`)**：
+  - 不帶參數執行 `./run.sh` 時預設進入主頁，以封面卡片網格顯示巴哈姆特動畫瘋近期更新動畫（含更新時間、最新集數、非同步載入封面縮圖）。
+  - 支援一鍵切換 **「📺 全部」** 與 **「⭐ 只看我的收藏」**，以及即時關鍵字篩選，點擊卡片直接切換至原生播放器播放。
 - **原生 GPU 硬體加速播放器 (`src/player.rs`, `src/mpv_ffi.rs`)**：
   - 動態載入系統 `libmpv.so.2`，透過 OpenGL FBO (`mpv_render_context_render`) 與 `glBlitFramebuffer` 直接渲染至視窗，啟用 `hwdec=auto-safe`。
   - 僅在影片有新影格時才觸發畫面重繪，極低記憶體與 CPU 佔用。

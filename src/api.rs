@@ -42,6 +42,17 @@ pub struct DanmuItem {
     pub time_sec: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeAnimeCard {
+    pub sn: String,
+    pub anime_sn: String,
+    pub title: String,
+    pub episode: String,
+    pub time_label: String,
+    pub cover_url: String,
+    pub is_favorite: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedAnime {
     pub sn: Option<String>,
@@ -182,6 +193,124 @@ pub fn build_http_client(cookie: &str, user_agent: &str) -> Result<reqwest::Clie
         .gzip(true)
         .build()
         .context("建立 HTTP 客戶端失敗")
+}
+
+pub async fn fetch_home_recent(cookie: &str, user_agent: &str) -> Result<Vec<HomeAnimeCard>> {
+    let client = build_http_client(cookie, user_agent)?;
+    let resp = client
+        .get(ANI_REFERER)
+        .send()
+        .await
+        .context("讀取動畫瘋首頁失敗")?;
+    let status = resp.status();
+    let html = resp.text().await.unwrap_or_default();
+
+    if status.as_u16() == 403 || html.contains("Just a moment...") || html.contains("cf-turnstile") {
+        return Err(anyhow!(
+            "首頁受 Cloudflare 驗證保護（HTTP {status}），請點右上角「Chrome 登入」同步 Cookie 後重試。"
+        ));
+    }
+
+    let cards = parse_home_recent_html(&html);
+    if cards.is_empty() {
+        return Err(anyhow!("未從動畫瘋首頁解析到近期更新動畫（HTTP {status}）"));
+    }
+    Ok(cards)
+}
+
+pub async fn fetch_cover_rgba(url: &str, user_agent: &str) -> Result<(usize, usize, Vec<u8>)> {
+    let client = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let bytes = client
+        .get(url)
+        .header(REFERER, ANI_REFERER)
+        .send()
+        .await?
+        .bytes()
+        .await?;
+    let img = image::load_from_memory(&bytes)?;
+    let resized = img.thumbnail(320, 460);
+    let rgba = resized.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w as usize, h as usize, rgba.into_raw()))
+}
+
+pub fn parse_home_recent_html(html: &str) -> Vec<HomeAnimeCard> {
+    let mut cards = Vec::new();
+    let mut seen_sn = HashSet::new();
+
+    let sn_re = Regex::new(r#"href=['"]animeVideo\.php\?sn=(\d+)['"]"#).unwrap();
+    let anime_sn_re = Regex::new(r#"data-animesn=['"](\d+)['"]"#).unwrap();
+    let cover_re = Regex::new(r#"data-src=['"]([^'"]+)['"]"#).unwrap();
+    let title_re = Regex::new(r#"(?s)<p\s+class=['"]anime-name['"][^>]*>(.*?)</p>"#).unwrap();
+    let ep_re = Regex::new(r#"(?s)<div\s+class=['"]anime-episode['"][^>]*>.*?<p[^>]*>(.*?)</p>"#).unwrap();
+    let hours_re = Regex::new(r#"(?s)<span\s+class=['"]anime-hours['"][^>]*>(.*?)</span>"#).unwrap();
+
+    // Split by each `.newanime-date-area` block
+    let marker = "class='newanime-date-area";
+    let marker_dq = "class=\"newanime-date-area";
+    let split_pat = if html.contains(marker) { marker } else { marker_dq };
+
+    for chunk in html.split(split_pat).skip(1) {
+        // Skip hidden duplicate cards used for mobile/alternate view
+        let head: String = chunk.chars().take(120).collect();
+        if head.contains("newanime-content-hide") {
+            continue;
+        }
+
+        let Some(sn_cap) = sn_re.captures(chunk) else {
+            continue;
+        };
+        let sn = sn_cap[1].to_string();
+        if !seen_sn.insert(sn.clone()) {
+            continue;
+        }
+
+        let anime_sn = anime_sn_re
+            .captures(chunk)
+            .map(|c| c[1].to_string())
+            .unwrap_or_default();
+
+        let title = title_re
+            .captures(chunk)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_else(|| format!("sn={sn}"));
+
+        let episode = ep_re
+            .captures(chunk)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_default();
+
+        let time_label = hours_re
+            .captures(chunk)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_default();
+
+        let cover_url = cover_re
+            .captures(chunk)
+            .map(|c| c[1].trim().to_string())
+            .unwrap_or_default();
+
+        // Check favorite button active state inside this card block (limit scan before next card)
+        let fav_scope: &str = chunk.split("anime-detail-block").next().unwrap_or(chunk);
+        let is_favorite = fav_scope.contains("btn-favorite")
+            && (fav_scope.contains("btn-is-active") || fav_scope.contains("is-active"))
+            && !fav_scope.contains("btn-not-active");
+
+        cards.push(HomeAnimeCard {
+            sn,
+            anime_sn,
+            title,
+            episode,
+            time_label,
+            cover_url,
+            is_favorite,
+        });
+    }
+
+    cards
 }
 
 pub async fn load_target(raw: &str, cookie: &str, user_agent: &str) -> Result<LoadedAnime> {
@@ -750,5 +879,38 @@ mod tests {
             extract_playlist_url(&val).as_deref(),
             Some("https://bahamut.akamaized.net/abc/playlist_advance.m3u8?hdnts=1")
         );
+    }
+
+    #[test]
+    fn test_parse_home_recent_html() {
+        let sample = r#"
+<div class='newanime-date-area new-count-1 fadeIn' data-animesn='114209' data-date-code='1'>
+<a class='anime-card-block' href='animeVideo.php?sn=53391'>
+<span class='anime-hours'>01:00</span>
+<img class='lazyload' data-src='https://p2.bahamut.com.tw/B/2KU/31/test.JPG'>
+<div class='btn-card-block btn-favorite btn-is-active '></div>
+<div class='anime-detail-block'>
+<div class='anime-episode'><p>第12集</p></div>
+<p class='anime-name'>學生會也有洞！</p>
+</div>
+<div class='newanime-date-area new-count-2 fadeIn' data-animesn='114206'>
+<a class='anime-card-block' href='animeVideo.php?sn=53388'>
+<span class='anime-hours'>23:30</span>
+<img class='lazyload' data-src='https://p2.bahamut.com.tw/B/2KU/13/test2.JPG'>
+<div class='btn-card-block btn-favorite btn-not-active '></div>
+<div class='anime-detail-block'>
+<div class='anime-episode'><p>第5集</p></div>
+<p class='anime-name'>黑色五葉草</p>
+</div>
+"#;
+        let cards = parse_home_recent_html(sample);
+        assert_eq!(cards.len(), 2);
+        assert_eq!(cards[0].sn, "53391");
+        assert_eq!(cards[0].title, "學生會也有洞！");
+        assert_eq!(cards[0].episode, "第12集");
+        assert_eq!(cards[0].time_label, "01:00");
+        assert!(cards[0].is_favorite);
+        assert_eq!(cards[1].sn, "53388");
+        assert!(!cards[1].is_favorite);
     }
 }
