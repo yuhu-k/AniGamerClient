@@ -61,6 +61,7 @@ pub struct HomeAnimeCard {
 pub struct LoadedAnime {
     pub sn: Option<String>,
     pub title: String,
+    #[allow(dead_code)]
     pub cover_url: String,
     pub episodes: Vec<Episode>,
     pub master_url: Option<String>,
@@ -252,6 +253,127 @@ pub async fn fetch_home_recent(cookie: &str, user_agent: &str) -> Result<Vec<Hom
         matched_favs
     );
     Ok(cards)
+}
+
+/// Fetch the logged-in Bahamut account's watch history from `https://ani.gamer.com.tw/viewList.php`.
+pub async fn fetch_watch_history(cookie: &str, user_agent: &str) -> Result<Vec<HomeAnimeCard>> {
+    if !cookie.contains("BAHAID=") {
+        return Err(anyhow!("尚未登入巴哈姆特帳號，請先點擊「Chrome 登入」。"));
+    }
+    let client = build_http_client(cookie, user_agent)?;
+    let url = format!("{ANI_ORIGIN}/viewList.php");
+    let resp = client
+        .get(&url)
+        .header(REFERER, ANI_REFERER)
+        .send()
+        .await
+        .context("讀取巴哈姆特動畫瘋觀看紀錄失敗")?;
+    let status = resp.status();
+    let final_url = resp.url().to_string();
+    let html = resp.text().await.unwrap_or_default();
+
+    if status.as_u16() == 403 || html.contains("Just a moment...") || html.contains("cf-turnstile") {
+        return Err(anyhow!(
+            "觀看紀錄受 Cloudflare 驗證保護（HTTP {status}），請點右上角「Chrome 登入」刷新 Cookie 後重試。"
+        ));
+    }
+
+    if final_url.contains("login.php") || html.contains("id=\"form-login\"") {
+        return Err(anyhow!(
+            "巴哈姆特登入狀態已失效，請重新點擊「Chrome 登入」以同步帳號觀看紀錄。"
+        ));
+    }
+
+    let cards = parse_view_list_html(&html);
+    eprintln!(
+        "[ani-api] viewList.php ({final_url}) -> HTTP {status}, html={} bytes, items={}",
+        html.len(),
+        cards.len()
+    );
+    Ok(cards)
+}
+
+/// Parse `https://ani.gamer.com.tw/viewList.php` HTML into `HomeAnimeCard` items.
+pub fn parse_view_list_html(html: &str) -> Vec<HomeAnimeCard> {
+    // 1. Primary path: ani.gamer.com.tw theme-list-block / theme-list-main layout
+    let mut cards = parse_search_html(html);
+    if !cards.is_empty() {
+        return cards;
+    }
+
+    // 2. Fallback path: scan any <a href="animeVideo.php?sn=..."> or animeRef.php?sn=... blocks
+    let mut seen_sn = HashSet::new();
+    let link_re =
+        Regex::new(r#"(?i)href=['"](?:[^'"]*/)?(animeVideo|animeRef)\.php\?sn=(\d+)['"]"#).unwrap();
+    let title_re = Regex::new(
+        r#"(?s)<p\s+class=['"][^'"]*(?:theme-name|anime-name|title)[^'"]*['"][^>]*>(.*?)</p>"#,
+    )
+    .unwrap();
+    let ep_re = Regex::new(
+        r#"(?s)<(?:span|p|div)\s+class=['"][^'"]*(?:theme-number|anime-episode|episode)[^'"]*['"][^>]*>(.*?)</(?:span|p|div)>"#,
+    )
+    .unwrap();
+    let time_re = Regex::new(
+        r#"(?s)<(?:span|p|div)\s+class=['"][^'"]*(?:theme-time|anime-hours|view-time|date)[^'"]*['"][^>]*>(.*?)</(?:span|p|div)>"#,
+    )
+    .unwrap();
+    let cover_re = Regex::new(
+        r#"(?i)(?:data-src|src)=['"](https?://[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]"#,
+    )
+    .unwrap();
+    let alt_re = Regex::new(r#"(?i)\balt=['"]([^'"]+)['"]"#).unwrap();
+
+    for chunk in html.split("<a").skip(1) {
+        let block = chunk.split("</a>").next().unwrap_or(chunk);
+        let Some(cap) = link_re.captures(block) else {
+            continue;
+        };
+        let is_ref = cap[1].eq_ignore_ascii_case("animeRef");
+        let sn = cap[2].to_string();
+        if !seen_sn.insert(sn.clone()) {
+            continue;
+        }
+        let cover_url = cover_re
+            .captures(block)
+            .map(|c| c[1].trim().to_string())
+            .unwrap_or_default();
+        if cover_url.is_empty() {
+            continue;
+        }
+        let title = title_re
+            .captures(block)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                alt_re
+                    .captures(block)
+                    .map(|c| strip_html_tags(&c[1]).trim().to_string())
+                    .filter(|s| !s.is_empty() && s != "anime_pic")
+            })
+            .unwrap_or_else(|| format!("sn={sn}"));
+        let episode = ep_re
+            .captures(block)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_default();
+        let time_label = time_re
+            .captures(block)
+            .map(|c| strip_html_tags(&c[1]).trim().to_string())
+            .unwrap_or_default();
+
+        cards.push(HomeAnimeCard {
+            anime_sn: if is_ref { sn.clone() } else { String::new() },
+            sn,
+            title,
+            episode,
+            date_label: String::new(),
+            time_label,
+            cover_url,
+            is_favorite: false,
+            is_ref,
+        });
+    }
+
+    cards
 }
 
 async fn fetch_my_gather_sns(client: &reqwest::Client) -> HashSet<String> {
