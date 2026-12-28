@@ -255,125 +255,151 @@ pub async fn fetch_home_recent(cookie: &str, user_agent: &str) -> Result<Vec<Hom
     Ok(cards)
 }
 
-/// Fetch the logged-in Bahamut account's watch history from `https://ani.gamer.com.tw/viewList.php`.
+/// Fetch the logged-in Bahamut account's watch history from the official
+/// `https://api.gamer.com.tw/anime/v3/history.php` JSON API (up to 3 pages).
 pub async fn fetch_watch_history(cookie: &str, user_agent: &str) -> Result<Vec<HomeAnimeCard>> {
     if !cookie.contains("BAHAID=") {
         return Err(anyhow!("尚未登入巴哈姆特帳號，請先點擊「Chrome 登入」。"));
     }
     let client = build_http_client(cookie, user_agent)?;
-    let url = format!("{ANI_ORIGIN}/viewList.php");
-    let resp = client
-        .get(&url)
-        .header(REFERER, ANI_REFERER)
-        .send()
-        .await
-        .context("讀取巴哈姆特動畫瘋觀看紀錄失敗")?;
-    let status = resp.status();
-    let final_url = resp.url().to_string();
-    let html = resp.text().await.unwrap_or_default();
+    let mut all_cards = Vec::new();
+    let mut seen_sn = HashSet::new();
 
-    if status.as_u16() == 403 || html.contains("Just a moment...") || html.contains("cf-turnstile") {
-        return Err(anyhow!(
-            "觀看紀錄受 Cloudflare 驗證保護（HTTP {status}），請點右上角「Chrome 登入」刷新 Cookie 後重試。"
-        ));
+    for page in 1..=3usize {
+        let url = format!("{API_ORIGIN}/anime/v3/history.php?page={page}");
+        let resp = client
+            .get(&url)
+            .header(ORIGIN, ANI_ORIGIN)
+            .header(REFERER, format!("{ANI_ORIGIN}/viewList.php"))
+            .send()
+            .await
+            .context("讀取巴哈姆特帳號觀看紀錄失敗")?;
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+
+        if status.as_u16() == 403 || text.contains("Just a moment...") || text.contains("cf-turnstile") {
+            return Err(anyhow!(
+                "觀看紀錄受 Cloudflare 驗證保護（HTTP {status}），請點右上角「Chrome 登入」刷新 Cookie 後重試。"
+            ));
+        }
+
+        let (page_cards, total_page) = parse_history_api_json(&text).with_context(|| {
+            let preview: String = text.trim().chars().take(120).collect();
+            format!("解析觀看紀錄 API 失敗（HTTP {status}，回應：{preview:?}）")
+        })?;
+
+        eprintln!(
+            "[ani-api] history.php?page={page} -> HTTP {status}, items={}, totalPage={total_page}",
+            page_cards.len()
+        );
+
+        for card in page_cards {
+            if seen_sn.insert(card.sn.clone()) {
+                all_cards.push(card);
+            }
+        }
+
+        if page >= total_page || total_page == 0 {
+            break;
+        }
     }
 
-    if final_url.contains("login.php") || html.contains("id=\"form-login\"") {
-        return Err(anyhow!(
-            "巴哈姆特登入狀態已失效，請重新點擊「Chrome 登入」以同步帳號觀看紀錄。"
-        ));
-    }
-
-    let cards = parse_view_list_html(&html);
-    eprintln!(
-        "[ani-api] viewList.php ({final_url}) -> HTTP {status}, html={} bytes, items={}",
-        html.len(),
-        cards.len()
-    );
-    Ok(cards)
+    Ok(all_cards)
 }
 
-/// Parse `https://ani.gamer.com.tw/viewList.php` HTML into `HomeAnimeCard` items.
-pub fn parse_view_list_html(html: &str) -> Vec<HomeAnimeCard> {
-    // 1. Primary path: ani.gamer.com.tw theme-list-block / theme-list-main layout
-    let mut cards = parse_search_html(html);
-    if !cards.is_empty() {
-        return cards;
+/// Parse `https://api.gamer.com.tw/anime/v3/history.php` JSON response into `(cards, total_page)`.
+pub fn parse_history_api_json(json_str: &str) -> Result<(Vec<HomeAnimeCard>, usize)> {
+    let val: serde_json::Value = serde_json::from_str(json_str)?;
+
+    if let Some(err) = val.get("error") {
+        if !err.is_null() {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("登入狀態已失效，請重新點擊「Chrome 登入」");
+            return Err(anyhow!("{msg}"));
+        }
     }
 
-    // 2. Fallback path: scan any <a href="animeVideo.php?sn=..."> or animeRef.php?sn=... blocks
-    let mut seen_sn = HashSet::new();
-    let link_re =
-        Regex::new(r#"(?i)href=['"](?:[^'"]*/)?(animeVideo|animeRef)\.php\?sn=(\d+)['"]"#).unwrap();
-    let title_re = Regex::new(
-        r#"(?s)<p\s+class=['"][^'"]*(?:theme-name|anime-name|title)[^'"]*['"][^>]*>(.*?)</p>"#,
-    )
-    .unwrap();
-    let ep_re = Regex::new(
-        r#"(?s)<(?:span|p|div)\s+class=['"][^'"]*(?:theme-number|anime-episode|episode)[^'"]*['"][^>]*>(.*?)</(?:span|p|div)>"#,
-    )
-    .unwrap();
-    let time_re = Regex::new(
-        r#"(?s)<(?:span|p|div)\s+class=['"][^'"]*(?:theme-time|anime-hours|view-time|date)[^'"]*['"][^>]*>(.*?)</(?:span|p|div)>"#,
-    )
-    .unwrap();
-    let cover_re = Regex::new(
-        r#"(?i)(?:data-src|src)=['"](https?://[^'"]+\.(?:jpg|jpeg|png|webp)[^'"]*)['"]"#,
-    )
-    .unwrap();
-    let alt_re = Regex::new(r#"(?i)\balt=['"]([^'"]+)['"]"#).unwrap();
+    let data = val
+        .get("data")
+        .ok_or_else(|| anyhow!("觀看紀錄回應缺少 data 欄位"))?;
+    let total_page = data
+        .get("totalPage")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1) as usize;
+    let Some(list) = data.get("history").and_then(|v| v.as_array()) else {
+        return Ok((Vec::new(), total_page));
+    };
 
-    for chunk in html.split("<a").skip(1) {
-        let block = chunk.split("</a>").next().unwrap_or(chunk);
-        let Some(cap) = link_re.captures(block) else {
+    let mut cards = Vec::with_capacity(list.len());
+    for item in list {
+        let video_sn = item
+            .get("videoSn")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
+            .unwrap_or_default();
+        if video_sn.is_empty() {
             continue;
+        }
+        let anime_sn = item
+            .get("animeSn")
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(|s| s.to_string())))
+            .unwrap_or_default();
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("未命名動畫")
+            .trim()
+            .to_string();
+        let cover_url = item
+            .get("cover")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let ep_raw = item
+            .get("episode")
+            .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_u64().map(|n| n.to_string())))
+            .unwrap_or_default();
+        let episode = if ep_raw.is_empty() {
+            String::new()
+        } else if ep_raw.contains('集') {
+            ep_raw
+        } else {
+            format!("第 {ep_raw} 集")
         };
-        let is_ref = cap[1].eq_ignore_ascii_case("animeRef");
-        let sn = cap[2].to_string();
-        if !seen_sn.insert(sn.clone()) {
-            continue;
-        }
-        let cover_url = cover_re
-            .captures(block)
-            .map(|c| c[1].trim().to_string())
-            .unwrap_or_default();
-        if cover_url.is_empty() {
-            continue;
-        }
-        let title = title_re
-            .captures(block)
-            .map(|c| strip_html_tags(&c[1]).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                alt_re
-                    .captures(block)
-                    .map(|c| strip_html_tags(&c[1]).trim().to_string())
-                    .filter(|s| !s.is_empty() && s != "anime_pic")
-            })
-            .unwrap_or_else(|| format!("sn={sn}"));
-        let episode = ep_re
-            .captures(block)
-            .map(|c| strip_html_tags(&c[1]).trim().to_string())
-            .unwrap_or_default();
-        let time_label = time_re
-            .captures(block)
-            .map(|c| strip_html_tags(&c[1]).trim().to_string())
-            .unwrap_or_default();
+
+        // Format "2026-12-29 00:41:15" -> date_label="12/29", time_label="00:41"
+        let watch_time = item
+            .get("watchTime")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let (date_label, time_label) = if let Some((d, t)) = watch_time.split_once(' ') {
+            let short_d = d
+                .split_once('-')
+                .map(|(_, md)| md.replace('-', "/"))
+                .unwrap_or_else(|| d.to_string());
+            let short_t = t.get(..5).unwrap_or(t).to_string();
+            (short_d, short_t)
+        } else {
+            (watch_time.to_string(), String::new())
+        };
 
         cards.push(HomeAnimeCard {
-            anime_sn: if is_ref { sn.clone() } else { String::new() },
-            sn,
+            sn: video_sn,
+            anime_sn,
             title,
             episode,
-            date_label: String::new(),
+            date_label,
             time_label,
             cover_url,
             is_favorite: false,
-            is_ref,
+            is_ref: false,
         });
     }
 
-    cards
+    Ok((cards, total_page))
 }
 
 async fn fetch_my_gather_sns(client: &reqwest::Client) -> HashSet<String> {
@@ -1371,5 +1397,33 @@ mod tests {
         parse_my_gather_sns(html, &mut sns);
         assert!(sns.contains("114206"));
         assert!(sns.contains("114209"));
+    }
+
+    #[test]
+    fn test_parse_history_api_json() {
+        let sample = r#"{
+            "data": {
+                "totalPage": 3,
+                "history": [
+                    {
+                        "animeSn": 114195,
+                        "videoSn": 51689,
+                        "title": "轉生就是劍 第二季",
+                        "cover": "https://p2.bahamut.com.tw/B/ACG/c/31/0000129331.JPG",
+                        "episode": "1",
+                        "watchTime": "2026-12-29 00:41:15"
+                    }
+                ]
+            }
+        }"#;
+        let (cards, total_page) = parse_history_api_json(sample).unwrap();
+        assert_eq!(total_page, 3);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].sn, "51689");
+        assert_eq!(cards[0].anime_sn, "114195");
+        assert_eq!(cards[0].title, "轉生就是劍 第二季");
+        assert_eq!(cards[0].episode, "第 1 集");
+        assert_eq!(cards[0].date_label, "12/29");
+        assert_eq!(cards[0].time_label, "00:41");
     }
 }
