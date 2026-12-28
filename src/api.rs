@@ -61,6 +61,7 @@ pub struct HomeAnimeCard {
 pub struct LoadedAnime {
     pub sn: Option<String>,
     pub title: String,
+    pub cover_url: String,
     pub episodes: Vec<Episode>,
     pub master_url: Option<String>,
     pub qualities: Vec<QualityVariant>,
@@ -565,6 +566,7 @@ pub async fn load_target(raw: &str, cookie: &str, user_agent: &str) -> Result<Lo
             Ok(LoadedAnime {
                 sn: None,
                 title,
+                cover_url: String::new(),
                 episodes: Vec::new(),
                 master_url: Some(url),
                 qualities,
@@ -618,6 +620,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
     let (page_res, danmu_res) = tokio::join!(page_fut, danmu_fut);
 
     let mut title = format!("動畫瘋 sn={sn}");
+    let mut cover_url = String::new();
     let mut episodes = Vec::new();
     let mut notice: Option<String> = None;
 
@@ -633,6 +636,9 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             } else {
                 if let Some(t) = parse_title_from_html(&html) {
                     title = t;
+                }
+                if let Some(img) = parse_og_image_from_html(&html) {
+                    cover_url = img;
                 }
                 episodes = parse_episodes_from_html(&html, sn);
             }
@@ -656,6 +662,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         return Ok(LoadedAnime {
             sn: Some(sn.to_string()),
             title,
+            cover_url,
             episodes,
             master_url: None,
             qualities: Vec::new(),
@@ -682,6 +689,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         return Ok(LoadedAnime {
             sn: Some(sn.to_string()),
             title,
+            cover_url,
             episodes,
             master_url: None,
             qualities: Vec::new(),
@@ -702,6 +710,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             return Ok(LoadedAnime {
                 sn: Some(sn.to_string()),
                 title,
+                cover_url,
                 episodes,
                 master_url: None,
                 qualities: Vec::new(),
@@ -744,6 +753,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         return Ok(LoadedAnime {
             sn: Some(sn.to_string()),
             title,
+            cover_url,
             episodes,
             master_url: None,
             qualities: Vec::new(),
@@ -758,6 +768,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         return Ok(LoadedAnime {
             sn: Some(sn.to_string()),
             title,
+            cover_url,
             episodes,
             master_url: None,
             qualities: Vec::new(),
@@ -810,6 +821,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
         return Ok(LoadedAnime {
             sn: Some(sn.to_string()),
             title,
+            cover_url,
             episodes,
             master_url: None,
             qualities: Vec::new(),
@@ -835,6 +847,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             return Ok(LoadedAnime {
                 sn: Some(sn.to_string()),
                 title,
+                cover_url,
                 episodes,
                 master_url: None,
                 qualities: Vec::new(),
@@ -858,6 +871,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
             return Ok(LoadedAnime {
                 sn: Some(sn.to_string()),
                 title,
+                cover_url,
                 episodes,
                 master_url: None,
                 qualities: Vec::new(),
@@ -880,6 +894,7 @@ async fn load_ani_gamer_sn(sn: &str, cookie: &str, user_agent: &str) -> Result<L
     Ok(LoadedAnime {
         sn: Some(sn.to_string()),
         title,
+        cover_url,
         episodes,
         master_url: Some(src),
         qualities,
@@ -978,6 +993,23 @@ pub fn parse_episodes_from_html(html: &str, current_sn: &str) -> Vec<Episode> {
         });
     }
     episodes
+}
+
+fn parse_og_image_from_html(html: &str) -> Option<String> {
+    let og_re = Regex::new(
+        r#"(?i)<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']|<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']"#,
+    )
+    .ok()?;
+    if let Some(cap) = og_re.captures(html) {
+        let raw = cap.get(1).or_else(|| cap.get(2))?.as_str().trim();
+        if !raw.is_empty() {
+            if raw.starts_with("//") {
+                return Some(format!("https:{raw}"));
+            }
+            return Some(raw.to_string());
+        }
+    }
+    None
 }
 
 pub fn parse_danmu_json(json_str: &str) -> Vec<DanmuItem> {

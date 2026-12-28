@@ -3,10 +3,77 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_SN: &str = "53391";
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchHistoryEntry {
+    pub sn: String,
+    pub title: String,
+    pub episode: String,
+    pub cover_url: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub watched_at: u64,
+}
+
+pub fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub struct WatchHistory;
+
+impl WatchHistory {
+    pub fn path() -> PathBuf {
+        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("ani-gamer-client").join("watch_history.json")
+    }
+
+    pub fn load() -> Vec<WatchHistoryEntry> {
+        let path = Self::path();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Ok(list) = serde_json::from_str::<Vec<WatchHistoryEntry>>(&content) {
+                return list;
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn save(entries: &[WatchHistoryEntry]) -> Result<()> {
+        let path = Self::path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let content = serde_json::to_string_pretty(entries)?;
+        fs::write(path, content)?;
+        Ok(())
+    }
+
+    pub fn upsert(entries: &mut Vec<WatchHistoryEntry>, mut entry: WatchHistoryEntry) {
+        if let Some(pos) = entries.iter().position(|e| e.sn == entry.sn) {
+            let old = entries.remove(pos);
+            if entry.cover_url.is_empty() {
+                entry.cover_url = old.cover_url;
+            }
+            if entry.episode.is_empty() {
+                entry.episode = old.episode;
+            }
+            if entry.duration_sec <= 0.1 && old.duration_sec > 0.1 {
+                entry.duration_sec = old.duration_sec;
+            }
+        }
+        entries.insert(0, entry);
+        if entries.len() > 100 {
+            entries.truncate(100);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -139,5 +206,51 @@ mod tests {
         let raw = r#"[{"name":"BAHAID","value":"abc"},{"name":"BAHARUNE","value":"def"}]"#;
         let out = AppConfig::normalize_cookie_input(raw);
         assert_eq!(out, "BAHAID=abc; BAHARUNE=def");
+    }
+
+    #[test]
+    fn test_watch_history_upsert_and_dedup() {
+        let mut hist = Vec::new();
+        WatchHistory::upsert(
+            &mut hist,
+            WatchHistoryEntry {
+                sn: "53391".to_string(),
+                title: "測試動畫".to_string(),
+                episode: "1".to_string(),
+                cover_url: "https://example.com/1.jpg".to_string(),
+                position_sec: 120.0,
+                duration_sec: 1440.0,
+                watched_at: 1000,
+            },
+        );
+        WatchHistory::upsert(
+            &mut hist,
+            WatchHistoryEntry {
+                sn: "99999".to_string(),
+                title: "另一部".to_string(),
+                episode: "2".to_string(),
+                cover_url: String::new(),
+                position_sec: 50.0,
+                duration_sec: 1440.0,
+                watched_at: 1005,
+            },
+        );
+        // Re-watching 53391 moves it back to index 0 and preserves cover_url when empty
+        WatchHistory::upsert(
+            &mut hist,
+            WatchHistoryEntry {
+                sn: "53391".to_string(),
+                title: "測試動畫".to_string(),
+                episode: "1".to_string(),
+                cover_url: String::new(),
+                position_sec: 300.0,
+                duration_sec: 1440.0,
+                watched_at: 1010,
+            },
+        );
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].sn, "53391");
+        assert_eq!(hist[0].position_sec, 300.0);
+        assert_eq!(hist[0].cover_url, "https://example.com/1.jpg");
     }
 }

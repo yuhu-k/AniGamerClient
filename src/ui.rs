@@ -5,7 +5,7 @@ use crate::api::{
     LoadedAnime, QualityVariant, ANI_ORIGIN,
 };
 use crate::auth::{clear_chrome_profile, extract_baha_id, login_via_chrome, ChromeLoginResult};
-use crate::config::AppConfig;
+use crate::config::{now_unix_secs, AppConfig, WatchHistory, WatchHistoryEntry};
 use crate::danmu::DanmuEngine;
 use crate::enhance::{
     download_anime4k_shaders, is_anime4k_installed, InterpMode, TargetFps, TargetResolution,
@@ -38,6 +38,7 @@ enum ViewMode {
 enum HomeFilter {
     All,
     Favorites,
+    History,
     Search,
 }
 
@@ -72,10 +73,16 @@ pub struct AniPlayerApp {
     input_text: String,
     current_sn: Option<String>,
     title: String,
+    current_cover_url: String,
     episodes: Vec<Episode>,
     master_url: Option<String>,
     qualities: Vec<QualityVariant>,
     active_quality: String,
+
+    // Watch history
+    watch_history: Vec<WatchHistoryEntry>,
+    last_history_save: Instant,
+    pending_resume_seek: Option<(String, f64)>,
 
     // Home page (recently updated anime, favorites & full-site search)
     home_cards: Vec<HomeAnimeCard>,
@@ -146,11 +153,15 @@ impl AniPlayerApp {
             },
             input_text: initial_target.clone().unwrap_or_default(),
             current_sn: None,
-            title: "巴哈姆特動畫瘋 Rust Player".to_string(),
+            title: "巴哈姆特動畫瘋".to_string(),
+            current_cover_url: String::new(),
             episodes: Vec::new(),
             master_url: None,
             qualities: Vec::new(),
             active_quality: "Auto".to_string(),
+            watch_history: WatchHistory::load(),
+            last_history_save: Instant::now(),
+            pending_resume_seek: None,
             home_cards: Vec::new(),
             home_loading: false,
             home_error: None,
@@ -390,10 +401,59 @@ impl AniPlayerApp {
         }
     }
 
+    fn record_current_watch_progress(&mut self, position_override: Option<f64>) {
+        let Some(sn) = self.current_sn.clone() else {
+            return;
+        };
+        if sn.is_empty() {
+            return;
+        }
+        let state = self.player.state();
+        let position_sec = position_override.unwrap_or(state.position).max(0.0);
+        let duration_sec = state.duration.max(0.0);
+        let episode = self
+            .episodes
+            .iter()
+            .find(|e| e.active)
+            .map(|e| e.label.clone())
+            .unwrap_or_default();
+
+        // Try to resolve cover URL from current_cover_url or cached home/search cards
+        let cover_url = if !self.current_cover_url.is_empty() {
+            self.current_cover_url.clone()
+        } else {
+            self.home_cards
+                .iter()
+                .chain(self.search_results.iter())
+                .find(|c| c.sn == sn)
+                .map(|c| c.cover_url.clone())
+                .unwrap_or_default()
+        };
+
+        WatchHistory::upsert(
+            &mut self.watch_history,
+            WatchHistoryEntry {
+                sn,
+                title: self.title.clone(),
+                episode,
+                cover_url,
+                position_sec,
+                duration_sec,
+                watched_at: now_unix_secs(),
+            },
+        );
+        let _ = WatchHistory::save(&self.watch_history);
+        self.last_history_save = Instant::now();
+    }
+
     fn trigger_load(&mut self, raw: String) {
         let trimmed = raw.trim().to_string();
         if trimmed.is_empty() {
             return;
+        }
+        // Flush current watch progress before switching episodes
+        if self.current_sn.is_some() && self.master_url.is_some() {
+            self.record_current_watch_progress(None);
         }
         self.view_mode = ViewMode::Player;
         self.input_text = trimmed.clone();
@@ -457,6 +517,7 @@ impl AniPlayerApp {
                     self.loading = false;
                     self.current_sn = loaded.sn.clone();
                     self.title = loaded.title;
+                    self.current_cover_url = loaded.cover_url;
                     self.episodes = loaded.episodes;
                     self.master_url = loaded.master_url.clone();
                     self.qualities = loaded.qualities;
@@ -467,6 +528,15 @@ impl AniPlayerApp {
                         self.show_sidebar = true;
                     }
 
+                    // Check if we have a pending resume seek for this episode
+                    let resume_sec = self.pending_resume_seek.take().and_then(|(rsn, pos)| {
+                        if self.current_sn.as_deref() == Some(rsn.as_str()) && pos > 5.0 {
+                            Some(pos)
+                        } else {
+                            None
+                        }
+                    });
+
                     // Pick preferred quality if available, else master_url
                     if let Some(pref) = self
                         .qualities
@@ -476,15 +546,20 @@ impl AniPlayerApp {
                     {
                         self.active_quality = pref.label.clone();
                         let url = pref.url.clone();
-                        self.start_playback(&url, None);
+                        self.start_playback(&url, resume_sec);
                     } else if let Some(url) = loaded.master_url {
                         self.active_quality = "Auto".to_string();
-                        self.start_playback(&url, None);
+                        self.start_playback(&url, resume_sec);
                     } else {
                         self.player.stop();
                     }
 
-                    if self.danmu.len() > 0 {
+                    // Immediately record this episode into Watch History
+                    self.record_current_watch_progress(resume_sec.or(Some(0.0)));
+
+                    if let Some(pos) = resume_sec {
+                        self.set_toast(format!("繼續播放 {}", format_time(pos)));
+                    } else if self.danmu.len() > 0 {
                         self.set_toast(format!("已載入 {} 則彈幕", self.danmu.len()));
                     }
                 }
@@ -745,6 +820,15 @@ impl eframe::App for AniPlayerApp {
         let state = self.player.state();
         self.handle_shortcuts(ctx, &state);
 
+        // Periodically save playback progress into watch history every 10s
+        if self.view_mode == ViewMode::Player
+            && self.current_sn.is_some()
+            && state.duration > 5.0
+            && self.last_history_save.elapsed() >= Duration::from_secs(10)
+        {
+            self.record_current_watch_progress(None);
+        }
+
         // Track actual rendered FPS (1-second rolling window)
         let now = Instant::now();
         self.frame_times.push_back(now);
@@ -953,6 +1037,7 @@ impl eframe::App for AniPlayerApp {
                             });
                         });
                     if go_home {
+                        self.record_current_watch_progress(None);
                         self.player.set_paused(true);
                         self.view_mode = ViewMode::Home;
                         if self.home_cards.is_empty() && !self.home_loading {
@@ -1100,6 +1185,7 @@ impl eframe::App for AniPlayerApp {
     }
 
     fn on_exit(&mut self, gl: Option<&egui_glow::glow::Context>) {
+        self.record_current_watch_progress(None);
         let _ = self.config.save();
         if let Some(gl) = gl {
             self.player.destroy_gl(gl);
@@ -1241,14 +1327,16 @@ impl AniPlayerApp {
                 let total_count = self.home_cards.len();
                 let fav_count = self.home_cards.iter().filter(|c| c.is_favorite).count();
 
-                // Section header: 24px title + full-pill filter bar (solid #FFB3B5 active) + refresh pill
+                // Section header: 24px title + full-pill filter bar (solid #FFB3B5 active) + action pill
+                let history_count = self.watch_history.len();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
 
-                    let heading_text = if self.home_filter == HomeFilter::Search {
-                        format!("搜尋結果 · {}", self.search_keyword_active)
-                    } else {
-                        "近期更新動畫".to_string()
+                    let heading_text = match self.home_filter {
+                        HomeFilter::Search => format!("搜尋結果 · {}", self.search_keyword_active),
+                        HomeFilter::History => "觀看紀錄".to_string(),
+                        HomeFilter::Favorites => "我的收藏".to_string(),
+                        HomeFilter::All => "近期更新動畫".to_string(),
                     };
                     ui.label(
                         RichText::new(heading_text)
@@ -1288,6 +1376,17 @@ impl AniPlayerApp {
                                     self.home_error = None;
                                 }
 
+                                if stitch_filter_pill(
+                                    ui,
+                                    self.home_filter == HomeFilter::History,
+                                    &format!("觀看紀錄 ({history_count})"),
+                                )
+                                .clicked()
+                                {
+                                    self.home_filter = HomeFilter::History;
+                                    self.home_error = None;
+                                }
+
                                 if !self.search_keyword_active.is_empty()
                                     && stitch_filter_pill(
                                         ui,
@@ -1302,31 +1401,53 @@ impl AniPlayerApp {
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let refresh_label = if self.home_loading || self.search_loading {
-                            "更新中..."
+                        if self.home_filter == HomeFilter::History {
+                            if !self.watch_history.is_empty() {
+                                let clear_btn = egui::Button::new(
+                                    RichText::new("清空紀錄").size(13.0).color(TEXT_SECONDARY),
+                                )
+                                .fill(BG_CARD)
+                                .stroke(Stroke::new(1.0_f32, OUTLINE_VARIANT))
+                                .corner_radius(CornerRadius::same(99));
+                                if ui.add(clear_btn).clicked() {
+                                    self.watch_history.clear();
+                                    let _ = WatchHistory::save(&self.watch_history);
+                                    self.set_toast("已清空觀看紀錄");
+                                }
+                            }
                         } else {
-                            "重新整理"
-                        };
-                        let refresh_btn = egui::Button::new(
-                            RichText::new(refresh_label).size(13.0).color(TEXT_PRIMARY),
-                        )
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1.0_f32, OUTLINE_VARIANT))
-                        .corner_radius(CornerRadius::same(99));
-                        if ui.add(refresh_btn).clicked() {
-                            if self.home_filter == HomeFilter::Search
-                                && !self.search_keyword_active.is_empty()
-                            {
-                                self.home_search = self.search_keyword_active.clone();
-                                self.trigger_search();
+                            let refresh_label = if self.home_loading || self.search_loading {
+                                "更新中..."
                             } else {
-                                self.trigger_load_home();
+                                "重新整理"
+                            };
+                            let refresh_btn = egui::Button::new(
+                                RichText::new(refresh_label).size(13.0).color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1.0_f32, OUTLINE_VARIANT))
+                            .corner_radius(CornerRadius::same(99));
+                            if ui.add(refresh_btn).clicked() {
+                                if self.home_filter == HomeFilter::Search
+                                    && !self.search_keyword_active.is_empty()
+                                {
+                                    self.home_search = self.search_keyword_active.clone();
+                                    self.trigger_search();
+                                } else {
+                                    self.trigger_load_home();
+                                }
                             }
                         }
                     });
                 });
 
                 ui.add_space(20.0);
+
+                // Dedicated Watch History tab view
+                if self.home_filter == HomeFilter::History {
+                    self.draw_history_grid(ui);
+                    return;
+                }
 
                 if self.chrome_login_in_progress {
                     ui.centered_and_justified(|ui| {
@@ -1415,9 +1536,8 @@ impl AniPlayerApp {
                     self.home_cards
                         .iter()
                         .filter(|c| match self.home_filter {
-                            HomeFilter::All => true,
+                            HomeFilter::All | HomeFilter::History | HomeFilter::Search => true,
                             HomeFilter::Favorites => c.is_favorite,
-                            HomeFilter::Search => true,
                         })
                         .cloned()
                         .collect()
@@ -1431,6 +1551,7 @@ impl AniPlayerApp {
                                 "近期更新中沒有您加入收藏的動畫（或請試著重新整理 / 切換回「全部」）"
                             }
                             HomeFilter::Search => "找不到符合關鍵字的動畫，請試試其他關鍵字",
+                            HomeFilter::History => "尚無觀看紀錄",
                             HomeFilter::All => "尚無近期更新動畫資料",
                         };
                         ui.label(RichText::new(msg).size(15.0).color(Color32::from_gray(170)));
@@ -1657,6 +1778,264 @@ impl AniPlayerApp {
         }
 
         resp.clicked()
+    }
+
+    fn draw_history_grid(&mut self, ui: &mut egui::Ui) {
+        if self.watch_history.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(80.0);
+                ui.label(
+                    RichText::new("尚無觀看紀錄")
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new("開始播放任何動畫後，系統會自動記錄觀看集數與播放進度")
+                        .size(13.5)
+                        .color(TEXT_MUTED),
+                );
+            });
+            return;
+        }
+
+        let entries = self.watch_history.clone();
+        for entry in &entries {
+            if !entry.cover_url.is_empty() {
+                self.request_cover(&entry.cover_url);
+            }
+        }
+
+        let avail_w = ui.available_width();
+        let spacing = 24.0_f32;
+        let cols = if avail_w >= 860.0 {
+            3usize
+        } else if avail_w >= 540.0 {
+            2usize
+        } else {
+            1usize
+        };
+        let card_w = ((avail_w - spacing * (cols.saturating_sub(1) as f32)) / cols as f32)
+            .max(200.0);
+        let cover_h = (card_w * 9.0 / 16.0).round();
+
+        let mut resume_target: Option<(String, String, f64)> = None;
+        let mut remove_sn: Option<String> = None;
+
+        ScrollArea::vertical()
+            .id_salt("watch_history_scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                for row in entries.chunks(cols) {
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        for entry in row {
+                            ui.vertical(|ui| {
+                                ui.set_width(card_w);
+                                ui.spacing_mut().item_spacing.y = 8.0;
+
+                                let (thumb_rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(card_w, cover_h),
+                                    Sense::click(),
+                                );
+
+                                // Top-right delete button (rendered over thumb corner, intercepts clicks)
+                                let del_rect = egui::Rect::from_min_size(
+                                    egui::pos2(thumb_rect.right() - 32.0, thumb_rect.top() + 8.0),
+                                    Vec2::new(24.0, 24.0),
+                                );
+                                let del_resp = ui.interact(
+                                    del_rect,
+                                    ui.id().with(("hist_del", &entry.sn)),
+                                    Sense::click(),
+                                );
+
+                                let painter = ui.painter();
+                                let corner = CornerRadius::same(12);
+                                painter.rect_filled(thumb_rect, corner, BG_CARD);
+
+                                if let Some(tex) = self.cover_textures.get(&entry.cover_url) {
+                                    let uv = egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    );
+                                    painter.image(tex.id(), thumb_rect, uv, Color32::WHITE);
+                                } else {
+                                    painter.text(
+                                        thumb_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "載入封面...",
+                                        egui::FontId::proportional(12.0),
+                                        TEXT_MUTED,
+                                    );
+                                }
+
+                                // Hover subtle rim
+                                if resp.hovered() && !del_resp.hovered() {
+                                    painter.rect_stroke(
+                                        thumb_rect,
+                                        corner,
+                                        Stroke::new(1.5_f32, PRIMARY),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+
+                                // Top-left relative time pill
+                                let rel_text = format_relative_time(entry.watched_at);
+                                let rel_galley = painter.layout_no_wrap(
+                                    rel_text,
+                                    egui::FontId::proportional(11.0),
+                                    TEXT_PRIMARY,
+                                );
+                                let rel_rect = egui::Rect::from_min_size(
+                                    thumb_rect.min + Vec2::new(8.0, 8.0),
+                                    rel_galley.size() + Vec2::new(14.0, 6.0),
+                                );
+                                painter.rect_filled(
+                                    rel_rect,
+                                    CornerRadius::same(99),
+                                    Color32::from_rgba_unmultiplied(16, 13, 15, 215),
+                                );
+                                painter.galley(
+                                    rel_rect.min + Vec2::new(7.0, 3.0),
+                                    rel_galley,
+                                    TEXT_PRIMARY,
+                                );
+
+                                // Bottom-right episode + timestamp pill
+                                let ep_prefix = if entry.episode.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!("第 {} 集 · ", entry.episode)
+                                };
+                                let prog_text = if entry.duration_sec > 1.0 {
+                                    format!(
+                                        "{ep_prefix}{} / {}",
+                                        format_time(entry.position_sec),
+                                        format_time(entry.duration_sec)
+                                    )
+                                } else if entry.position_sec > 1.0 {
+                                    format!("{ep_prefix}{}", format_time(entry.position_sec))
+                                } else if !entry.episode.is_empty() {
+                                    format!("第 {} 集", entry.episode)
+                                } else {
+                                    "已觀看".to_string()
+                                };
+                                let prog_galley = painter.layout_no_wrap(
+                                    prog_text,
+                                    egui::FontId::monospace(11.0),
+                                    ON_ACCENT,
+                                );
+                                let prog_size = prog_galley.size() + Vec2::new(14.0, 6.0);
+                                let prog_rect = egui::Rect::from_min_size(
+                                    egui::pos2(
+                                        thumb_rect.right() - prog_size.x - 8.0,
+                                        thumb_rect.bottom() - prog_size.y - 12.0,
+                                    ),
+                                    prog_size,
+                                );
+                                painter.rect_filled(prog_rect, CornerRadius::same(99), ACCENT);
+                                painter.galley(
+                                    prog_rect.min + Vec2::new(7.0, 3.0),
+                                    prog_galley,
+                                    ON_ACCENT,
+                                );
+
+                                // Bottom progress bar along thumbnail edge
+                                if entry.duration_sec > 1.0 {
+                                    let frac = (entry.position_sec / entry.duration_sec)
+                                        .clamp(0.0, 1.0)
+                                        as f32;
+                                    let bar_bg = egui::Rect::from_min_max(
+                                        egui::pos2(thumb_rect.left() + 8.0, thumb_rect.bottom() - 6.0),
+                                        egui::pos2(thumb_rect.right() - 8.0, thumb_rect.bottom() - 3.0),
+                                    );
+                                    painter.rect_filled(
+                                        bar_bg,
+                                        CornerRadius::same(2),
+                                        Color32::from_rgba_unmultiplied(16, 13, 15, 190),
+                                    );
+                                    if frac > 0.005 {
+                                        let bar_fg = egui::Rect::from_min_max(
+                                            bar_bg.min,
+                                            egui::pos2(
+                                                bar_bg.left() + bar_bg.width() * frac,
+                                                bar_bg.max.y,
+                                            ),
+                                        );
+                                        painter.rect_filled(bar_fg, CornerRadius::same(2), PRIMARY);
+                                    }
+                                }
+
+                                // Top-right delete pill (shown on hover)
+                                if resp.hovered() || del_resp.hovered() {
+                                    let bg = if del_resp.hovered() {
+                                        ACCENT
+                                    } else {
+                                        Color32::from_rgba_unmultiplied(16, 13, 15, 200)
+                                    };
+                                    let fg = if del_resp.hovered() {
+                                        ON_ACCENT
+                                    } else {
+                                        TEXT_PRIMARY
+                                    };
+                                    painter.circle_filled(del_rect.center(), 11.0, bg);
+                                    painter.text(
+                                        del_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        egui::FontId::proportional(14.0),
+                                        fg,
+                                    );
+                                }
+
+                                // Title below thumbnail
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&entry.title)
+                                            .size(14.0)
+                                            .strong()
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                );
+
+                                if del_resp.clicked() {
+                                    remove_sn = Some(entry.sn.clone());
+                                } else if resp.clicked() {
+                                    let resume_pos = if entry.position_sec > 5.0
+                                        && (entry.duration_sec <= 1.0
+                                            || entry.position_sec < entry.duration_sec - 15.0)
+                                    {
+                                        entry.position_sec
+                                    } else {
+                                        0.0
+                                    };
+                                    resume_target =
+                                        Some((entry.sn.clone(), entry.title.clone(), resume_pos));
+                                }
+                            });
+                        }
+                    });
+                    ui.add_space(22.0);
+                }
+            });
+
+        if let Some(sn) = remove_sn {
+            self.watch_history.retain(|e| e.sn != sn);
+            let _ = WatchHistory::save(&self.watch_history);
+            self.set_toast("已移除該筆觀看紀錄");
+        } else if let Some((sn, title, resume_pos)) = resume_target {
+            if resume_pos > 5.0 {
+                self.pending_resume_seek = Some((sn.clone(), resume_pos));
+                self.set_toast(format!("載入「{title}」並續播 {}...", format_time(resume_pos)));
+            } else {
+                self.pending_resume_seek = None;
+                self.set_toast(format!("正在載入：{title}"));
+            }
+            self.trigger_load(sn);
+        }
     }
 
     fn draw_osd_bar(&mut self, ctx: &egui::Context, video_rect: egui::Rect, state: &PlaybackState) {
@@ -2458,6 +2837,22 @@ fn cinema_slider(
     }
 
     changed
+}
+
+fn format_relative_time(watched_at: u64) -> String {
+    let now = now_unix_secs();
+    let diff = now.saturating_sub(watched_at);
+    if diff < 60 {
+        "剛剛".to_string()
+    } else if diff < 3600 {
+        format!("{} 分鐘前", diff / 60)
+    } else if diff < 86400 {
+        format!("{} 小時前", diff / 3600)
+    } else if diff < 86400 * 30 {
+        format!("{} 天前", diff / 86400)
+    } else {
+        format!("{} 個月前", diff / (86400 * 30))
+    }
 }
 
 fn format_time(sec: f64) -> String {
