@@ -37,7 +37,7 @@ impl Default for AppConfig {
             danmu_opacity: 0.88,
             danmu_font_scale: 1.0,
             danmu_speed: 1.0,
-            danmu_area_ratio: 0.78,
+            danmu_area_ratio: 0.75,
             preferred_quality: "1080p".to_string(),
             upscale_mode: UpscaleMode::HighQuality,
             target_resolution: TargetResolution::Native,

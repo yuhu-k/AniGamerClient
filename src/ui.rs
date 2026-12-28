@@ -20,7 +20,7 @@ use crate::theme::{
 use egui::epaint::Shadow;
 use egui::{
     Align, Color32, ColorImage, CornerRadius, Frame, Key, Layout, Margin, RichText, ScrollArea,
-    Sense, Slider, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
+    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportCommand,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1832,18 +1832,15 @@ impl AniPlayerApp {
                                 self.player.set_muted(!state.muted);
                             }
 
-                            let mut vol = state.volume;
-                            ui.spacing_mut().slider_width = 70.0;
-                            if ui
-                                .add(Slider::new(&mut vol, 0.0..=150.0).show_value(false))
-                                .changed()
-                            {
-                                self.player.set_volume(vol);
-                                self.config.volume = vol;
+                            let mut vol = state.volume as f32;
+                            if cinema_slider(ui, &mut vol, 0.0..=150.0, 86.0) {
+                                let vol_f64 = vol as f64;
+                                self.player.set_volume(vol_f64);
+                                self.config.volume = vol_f64;
                             }
 
                             // Inline monospace timestamp (Stitch Player.html)
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                             ui.label(
                                 RichText::new(format!(
                                     "{} / {}",
@@ -1988,30 +1985,95 @@ impl AniPlayerApp {
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -96.0))
                 .show(ctx, |ui| {
                     let mut changed = false;
-                    changed |= ui
-                        .add(
-                            Slider::new(&mut self.config.danmu_opacity, 0.15..=1.0)
-                                .text("透明度"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            Slider::new(&mut self.config.danmu_font_scale, 0.6..=1.8)
-                                .text("字體大小"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            Slider::new(&mut self.config.danmu_speed, 0.5..=2.0)
-                                .text("滾動速度"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(
-                            Slider::new(&mut self.config.danmu_area_ratio, 0.25..=1.0)
-                                .text("顯示區域"),
-                        )
-                        .changed();
+                    egui::Grid::new("danmu_settings_grid")
+                        .num_columns(3)
+                        .spacing([10.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("透明度").size(12.5).color(TEXT_SECONDARY));
+                            changed |= cinema_slider(
+                                ui,
+                                &mut self.config.danmu_opacity,
+                                0.15..=1.0,
+                                140.0,
+                            );
+                            ui.add_sized(
+                                Vec2::new(42.0, 18.0),
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{:>3}%",
+                                        (self.config.danmu_opacity * 100.0).round() as i32
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                                ),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("字體大小").size(12.5).color(TEXT_SECONDARY));
+                            changed |= cinema_slider(
+                                ui,
+                                &mut self.config.danmu_font_scale,
+                                0.6..=1.8,
+                                140.0,
+                            );
+                            ui.add_sized(
+                                Vec2::new(42.0, 18.0),
+                                egui::Label::new(
+                                    RichText::new(format!("{:.2}x", self.config.danmu_font_scale))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                ),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("滾動速度").size(12.5).color(TEXT_SECONDARY));
+                            changed |= cinema_slider(
+                                ui,
+                                &mut self.config.danmu_speed,
+                                0.5..=2.0,
+                                140.0,
+                            );
+                            ui.add_sized(
+                                Vec2::new(42.0, 18.0),
+                                egui::Label::new(
+                                    RichText::new(format!("{:.2}x", self.config.danmu_speed))
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(TEXT_PRIMARY),
+                                ),
+                            );
+                            ui.end_row();
+
+                            ui.label(RichText::new("顯示區域").size(12.5).color(TEXT_SECONDARY));
+                            changed |= cinema_slider(
+                                ui,
+                                &mut self.config.danmu_area_ratio,
+                                0.25..=1.0,
+                                140.0,
+                            );
+                            ui.add_sized(
+                                Vec2::new(42.0, 18.0),
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{:>3}%",
+                                        (self.config.danmu_area_ratio * 100.0).round() as i32
+                                    ))
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                                ),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("底部已保留字幕保護區，避免遮擋字幕")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
                     if changed {
                         let _ = self.config.save();
                     }
@@ -2320,6 +2382,82 @@ fn pill_tab(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
         })
         .corner_radius(CornerRadius::same(99));
     ui.add(btn)
+}
+
+/// Custom fixed-width Stitch-style horizontal slider.
+/// Keeps a constant track width while dragging and never overflows into adjacent widgets.
+fn cinema_slider(
+    ui: &mut egui::Ui,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    width: f32,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(f32::EPSILON);
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::click_and_drag());
+    let mut changed = false;
+
+    let knob_r: f32 = if response.hovered() || response.dragged() {
+        6.5
+    } else {
+        5.5
+    };
+    let track_left = rect.left() + 7.0;
+    let track_right = (rect.right() - 7.0).max(track_left + 1.0);
+    let track_w = track_right - track_left;
+
+    if response.dragged() || response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let frac = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+            let next = min + frac * span;
+            if (next - *value).abs() > 1e-5 {
+                *value = next;
+                changed = true;
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let cy = rect.center().y;
+        let track_h = 4.0;
+        let frac = ((*value - min) / span).clamp(0.0, 1.0);
+        let knob_x = track_left + frac * track_w;
+
+        let full_track = egui::Rect::from_min_max(
+            egui::pos2(track_left, cy - track_h * 0.5),
+            egui::pos2(track_right, cy + track_h * 0.5),
+        );
+        painter.rect_filled(
+            full_track,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 52),
+        );
+
+        if frac > 0.001 {
+            let fill_track = egui::Rect::from_min_max(
+                egui::pos2(track_left, cy - track_h * 0.5),
+                egui::pos2(knob_x, cy + track_h * 0.5),
+            );
+            painter.rect_filled(fill_track, CornerRadius::same(2), PRIMARY);
+        }
+
+        let knob_fill = if response.hovered() || response.dragged() {
+            Color32::WHITE
+        } else {
+            PRIMARY
+        };
+        painter.circle_filled(egui::pos2(knob_x, cy), knob_r, knob_fill);
+        painter.circle_stroke(
+            egui::pos2(knob_x, cy),
+            knob_r,
+            Stroke::new(1.2_f32, BG_THEATER),
+        );
+    }
+
+    changed
 }
 
 fn format_time(sec: f64) -> String {

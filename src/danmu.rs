@@ -42,12 +42,18 @@ impl DanmuEngine {
 
         let base_font = (rect.height() * 0.036 * cfg.danmu_font_scale.clamp(0.6, 2.0)).clamp(14.0, 44.0);
         let line_height = base_font * 1.32;
-        let usable_height = (rect.height() * cfg.danmu_area_ratio.clamp(0.25, 1.0)).max(line_height);
-        let max_lanes = ((usable_height / line_height).floor() as usize).clamp(3, 24);
+        // Reserve bottom 18% of the video frame so neither scrolling nor bottom-fixed danmu cover subtitles
+        let top_pad = 10.0;
+        let subtitle_safe_margin = (rect.height() * 0.18).clamp(96.0, 200.0);
+        let safe_bottom = (rect.bottom() - subtitle_safe_margin).max(rect.top() + top_pad + line_height);
+        let safe_height = (safe_bottom - (rect.top() + top_pad)).max(line_height);
+        let usable_height = (safe_height * cfg.danmu_area_ratio.clamp(0.25, 1.0)).max(line_height);
+        let max_lanes = ((usable_height / line_height).floor() as usize).clamp(2, 20);
+        let bottom_max_lanes = max_lanes.min(4);
 
         let mut scroll_lane_right_edge = vec![f32::NEG_INFINITY; max_lanes];
         let mut top_lane_used = vec![false; max_lanes];
-        let mut bottom_lane_used = vec![false; max_lanes];
+        let mut bottom_lane_used = vec![false; bottom_max_lanes];
 
         let alpha = (cfg.danmu_opacity.clamp(0.1, 1.0) * 255.0).round() as u8;
         let shadow_alpha = ((alpha as f32) * 0.78).round() as u8;
@@ -92,21 +98,23 @@ impl DanmuEngine {
                     }
                     if let Some(lane) = top_lane_used.iter().position(|u| !*u) {
                         top_lane_used[lane] = true;
-                        let y = rect.top() + 8.0 + (lane as f32) * line_height;
-                        let pos = Pos2::new(rect.center().x, y);
-                        draw_outlined_text(painter, pos, Align2::CENTER_TOP, &item.text, font_id, color, shadow_color);
-                        drawn += 1;
+                        let y = rect.top() + top_pad + (lane as f32) * line_height;
+                        if y + line_height <= safe_bottom + 1.0 {
+                            let pos = Pos2::new(rect.center().x, y);
+                            draw_outlined_text(painter, pos, Align2::CENTER_TOP, &item.text, font_id, color, shadow_color);
+                            drawn += 1;
+                        }
                     }
                 }
-                // Bottom fixed
+                // Bottom fixed (strictly above subtitle safe margin)
                 2 => {
                     if elapsed > FIXED_DURATION {
                         continue;
                     }
                     if let Some(lane) = bottom_lane_used.iter().position(|u| !*u) {
                         bottom_lane_used[lane] = true;
-                        let y = rect.bottom() - 56.0 - (lane as f32) * line_height;
-                        if y > rect.top() {
+                        let y = safe_bottom - (lane as f32) * line_height;
+                        if y - line_height >= rect.top() + top_pad {
                             let pos = Pos2::new(rect.center().x, y);
                             draw_outlined_text(painter, pos, Align2::CENTER_BOTTOM, &item.text, font_id, color, shadow_color);
                             drawn += 1;
@@ -138,10 +146,12 @@ impl DanmuEngine {
                         });
 
                     scroll_lane_right_edge[chosen_lane] = right_edge;
-                    let y = rect.top() + 8.0 + (chosen_lane as f32) * line_height;
-                    let pos = Pos2::new(x, y);
-                    draw_outlined_text(painter, pos, Align2::LEFT_TOP, &item.text, font_id, color, shadow_color);
-                    drawn += 1;
+                    let y = rect.top() + top_pad + (chosen_lane as f32) * line_height;
+                    if y + line_height <= safe_bottom + 1.0 {
+                        let pos = Pos2::new(x, y);
+                        draw_outlined_text(painter, pos, Align2::LEFT_TOP, &item.text, font_id, color, shadow_color);
+                        drawn += 1;
+                    }
                 }
             }
         }

@@ -67,31 +67,31 @@ pub fn apply_cinema_theme(ctx: &egui::Context) {
     v.widgets.noninteractive.weak_bg_fill = BG_CARD;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_SECONDARY);
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(99);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
     v.widgets.inactive.bg_fill = BG_CARD;
     v.widgets.inactive.weak_bg_fill = BG_ELEVATED;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    v.widgets.inactive.corner_radius = CornerRadius::same(99);
+    v.widgets.inactive.corner_radius = CornerRadius::same(8);
 
     v.widgets.hovered.bg_fill = BG_ELEVATED;
     v.widgets.hovered.weak_bg_fill = BG_HIGHEST;
     v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.hovered.corner_radius = CornerRadius::same(99);
+    v.widgets.hovered.corner_radius = CornerRadius::same(8);
 
     v.widgets.active.bg_fill = PRIMARY;
     v.widgets.active.weak_bg_fill = PRIMARY;
     v.widgets.active.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, ON_PRIMARY);
-    v.widgets.active.corner_radius = CornerRadius::same(99);
+    v.widgets.active.corner_radius = CornerRadius::same(8);
 
     v.widgets.open.bg_fill = BG_ELEVATED;
     v.widgets.open.weak_bg_fill = BG_ELEVATED;
     v.widgets.open.bg_stroke = Stroke::new(1.0_f32, PRIMARY);
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.open.corner_radius = CornerRadius::same(99);
+    v.widgets.open.corner_radius = CornerRadius::same(8);
 
     v.slider_trailing_fill = true;
 
